@@ -2,7 +2,7 @@ name: Ucus Takip
 
 on:
   schedule:
-    - cron: "17 6 * * *"   # her gün 06:17 UTC = Polonya saatiyle 07:17
+    - cron: "17 */4 * * *"   # her gün 06:17 UTC = Polonya saatiyle 07:17
   workflow_dispatch:        # elle çalıştırma butonu
 
 jobs:
