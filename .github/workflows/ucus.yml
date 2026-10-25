@@ -2,8 +2,14 @@ name: Ucus Takip
 
 on:
   schedule:
-    - cron: "17 */4 * * *"   # her gün 06:17 UTC = Polonya saatiyle 07:17
-  workflow_dispatch:        # elle çalıştırma butonu
+    - cron: "17 */4 * * *"   # 4 saatte bir
+  workflow_dispatch:
+
+permissions:
+  contents: write   # hafıza dosyasını repo'ya geri yazabilmek için
+
+concurrency:
+  group: ucus-takip   # iki çalıştırma aynı anda olmasın
 
 jobs:
   tara:
@@ -18,3 +24,10 @@ jobs:
       - run: python ucuslar.py
         env:
           NTFY_KONU: ${{ secrets.NTFY_KONU }}
+      - name: Hafizayi kaydet
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add bildirilenler.json
+          git diff --staged --quiet || git commit -m "Bildirilen ucuslari guncelle"
+          git push
