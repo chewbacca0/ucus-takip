@@ -14,17 +14,17 @@ KALKIS_HAVALIMANLARI = ["LUZ", "WMI", "WAW", "RZE", "KRK", "KTW", "LCJ"]
 
 # Her grup için: hangi ülkeler, dönüş gidişten kaç gün sonra olabilir
 GRUPLAR = [
-    {"ad": "Kısa (1-2 gün)",
+    {"ad": "Kisa (1-2 gun)",
      "ulkeler": ["Denmark", "Sweden", "Norway"],
      "donus_en_az": 0, "donus_en_cok": 1},
-    {"ad": "Uzun (3-4 gün)",
+    {"ad": "Uzun (3-4 gun)",
      "ulkeler": ["Spain", "Portugal", "Germany", "Iceland", "Belgium"],
      "donus_en_az": 2, "donus_en_cok": 3},
 ]
 ONCELIKLI_ULKELER = ["Belgium"]  # Brugge/Gent için Charleroi
 
-GIDIS_EN_GEC = "10:00"   # gidiş uçağı en geç bu saatte kalksın
-DONUS_EN_ERKEN = "18:00" # dönüş uçağı en erken bu saatte kalksın
+GIDIS_EN_GEC = "10:00"    # gidiş uçağı en geç bu saatte kalksın
+DONUS_EN_ERKEN = "18:00"  # dönüş uçağı en erken bu saatte kalksın
 
 BASLANGIC = date(2026, 11, 1)
 BITIS = date(2026, 12, 31)
@@ -36,11 +36,11 @@ HAFIZA_DOSYASI = Path("bildirilenler.json")
 
 
 def ulke(tam_ad):
-    return tam_ad.split(", ")[-1]   # "Brussels Charleroi, Belgium" -> "Belgium"
+    return tam_ad.split(", ")[-1]
 
 
 def sehir(tam_ad):
-    return tam_ad.split(", ")[0]    # "Brussels Charleroi, Belgium" -> "Brussels Charleroi"
+    return tam_ad.split(", ")[0]
 
 
 # ---------- 1. Tara ----------
@@ -49,7 +49,7 @@ bulunanlar = {}
 
 gun = max(BASLANGIC, date.today() + timedelta(days=1))
 while gun <= BITIS:
-    print(f"Taranıyor: {gun}")
+    print(f"Taraniyor: {gun}")
     for kod in KALKIS_HAVALIMANLARI:
         for grup in GRUPLAR:
             try:
@@ -69,10 +69,13 @@ while gun <= BITIS:
                 continue
 
             for g in geziler:
-                if ulke(g.outbound.destinationFull) in grup["ulkeler"] and g.totalPrice <= MAX_FIYAT:
-                    anahtar = (g.outbound.flightNumber, g.outbound.departureTime,
-                               g.inbound.flightNumber, g.inbound.departureTime)
-                    bulunanlar[anahtar] = g
+                if ulke(g.outbound.destinationFull) not in grup["ulkeler"]:
+                    continue
+                if g.totalPrice > MAX_FIYAT:
+                    continue
+                anahtar = (g.outbound.flightNumber, g.outbound.departureTime,
+                           g.inbound.flightNumber, g.inbound.departureTime)
+                bulunanlar[anahtar] = g
             time.sleep(0.4)
     gun += timedelta(days=1)
 
@@ -81,6 +84,7 @@ while gun <= BITIS:
 def sira(g):
     oncelikli = ulke(g.outbound.destinationFull) in ONCELIKLI_ULKELER
     return (not oncelikli, g.totalPrice)
+
 
 sayac = {}
 sonuclar = []
@@ -97,9 +101,12 @@ if HAFIZA_DOSYASI.exists():
 else:
     hafiza = {}
 
+
 def gezi_anahtari(g):
-    return (f"{g.outbound.flightNumber}_{g.outbound.departureTime:%Y-%m-%dT%H:%M}_"
-            f"{g.inbound.flightNumber}_{g.inbound.departureTime:%Y-%m-%dT%H:%M}")
+    git_saat = g.outbound.departureTime.strftime("%Y-%m-%dT%H:%M")
+    don_saat = g.inbound.departureTime.strftime("%Y-%m-%dT%H:%M")
+    return f"{g.outbound.flightNumber}_{git_saat}_{g.inbound.flightNumber}_{don_saat}"
+
 
 yeniler = []
 for g in sonuclar:
@@ -109,8 +116,10 @@ for g in sonuclar:
         yeniler.append((g, None))
     elif g.totalPrice < eski["fiyat"]:
         yeniler.append((g, eski["fiyat"]))
-    hafiza[anahtar] = {"fiyat": g.totalPrice,
-                       "tarih": f"{g.outbound.departureTime:%Y-%m-%d}"}
+    hafiza[anahtar] = {
+        "fiyat": g.totalPrice,
+        "tarih": g.outbound.departureTime.strftime("%Y-%m-%d"),
+    }
 
 bugun = date.today().isoformat()
 hafiza = {k: v for k, v in hafiza.items() if v["tarih"] >= bugun}
@@ -120,16 +129,37 @@ HAFIZA_DOSYASI.write_text(json.dumps(hafiza, indent=2), encoding="utf-8")
 # ---------- 4. Bildirim ----------
 bloklar = []
 for g, eski_fiyat in yeniler:
-    git, don = g.outbound, g.inbound
+    git = g.outbound
+    don = g.inbound
     yildiz = "⭐ " if ulke(git.destinationFull) in ONCELIKLI_ULKELER else ""
+
     if eski_fiyat is None:
         fiyat = f"{g.totalPrice:.0f} €"
     else:
         fiyat = f"{g.totalPrice:.0f} € (önce {eski_fiyat:.0f} €) 📉"
-    bloklar.append(
-        f"{yildiz}{sehir(git.destinationFull)} - {fiyat}\n"
-        f"Gidiş: {sehir(git.originFull)} ({git.origin}) → {sehir(git.destinationFull)} ({git.destination})  {git.departureTime:%d.%m %H:%M}\n"
-        f"Dönüş: {sehir(don.originFull)} ({don.origin}) → {sehir(don.destinationFull)} ({don.destination})  {don.departureTime:%d.%m %H:%M}"
-    )
 
-print(f"\nToplam {len(sonuclar)} gezi, bunlardan {len(bloklar)} tanesi yeni ya da
+    baslik = f"{yildiz}{sehir(git.destinationFull)} - {fiyat}"
+    gidis = (f"Gidiş: {sehir(git.originFull)} ({git.origin}) → "
+             f"{sehir(git.destinationFull)} ({git.destination})  "
+             f"{git.departureTime:%d.%m %H:%M}")
+    donus = (f"Dönüş: {sehir(don.originFull)} ({don.origin}) → "
+             f"{sehir(don.destinationFull)} ({don.destination})  "
+             f"{don.departureTime:%d.%m %H:%M}")
+    bloklar.append(baslik + "\n" + gidis + "\n" + donus)
+
+print("")
+print(f"Toplam {len(sonuclar)} gezi, {len(bloklar)} tanesi yeni ya da ucuzlamis.")
+print("")
+print("\n\n".join(bloklar))
+
+if bloklar and NTFY_KONU:
+    mesaj = "\n\n".join(bloklar[:15])
+    istek = urllib.request.Request(
+        f"https://ntfy.sh/{NTFY_KONU}",
+        data=mesaj.encode("utf-8"),
+        headers={"Title": f"{len(bloklar)} yeni ucuz gezi", "Tags": "airplane"},
+    )
+    urllib.request.urlopen(istek)
+    print("Telefona gonderildi.")
+elif not bloklar:
+    print("Yeni bir sey yok, bildirim gonderilmedi.")
