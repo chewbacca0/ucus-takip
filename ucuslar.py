@@ -13,14 +13,21 @@ NTFY_KONU = os.environ.get("NTFY_KONU")
 KALKIS_HAVALIMANLARI = ["LUZ", "WMI", "WAW", "RZE", "KRK", "KTW", "LCJ"]
 
 # Her grup için: hangi ülkeler, dönüş gidişten kaç gün sonra olabilir
+# "ulkeler": o ülkedeki tüm havalimanları
+# "havalimanlari": sadece belirli havalimanları (ülkenin tamamı değil)
 GRUPLAR = [
     {"ad": "Kisa (1-2 gun)",
-     "ulkeler": ["Denmark", "Sweden", "Norway"],
+     "ulkeler": ["Denmark", "Sweden", "Norway", "Austria", "Netherlands"],
+     "havalimanlari": ["NCE"],  # Nice (Fransa'nın geri kalanı hariç)
      "donus_en_az": 0, "donus_en_cok": 1},
     {"ad": "Uzun (3-4 gun)",
      "ulkeler": ["Spain", "Portugal", "Germany", "Iceland", "Belgium"],
+     "havalimanlari": [],
      "donus_en_az": 2, "donus_en_cok": 3},
 ]
+
+# Hiçbir grupta istenmeyen havalimanları
+HARIC_HAVALIMANLARI = ["FMM"]  # Memmingen
 ONCELIKLI_ULKELER = ["Belgium"]  # Brugge/Gent için Charleroi
 
 GIDIS_EN_GEC = "10:00"    # gidiş uçağı en geç bu saatte kalksın
@@ -69,7 +76,11 @@ while gun <= BITIS:
                 continue
 
             for g in geziler:
-                if ulke(g.outbound.destinationFull) not in grup["ulkeler"]:
+                varis = g.outbound.destination
+                if varis in HARIC_HAVALIMANLARI:
+                    continue
+                if (ulke(g.outbound.destinationFull) not in grup["ulkeler"]
+                        and varis not in grup["havalimanlari"]):
                     continue
                 if g.totalPrice > MAX_FIYAT:
                     continue
