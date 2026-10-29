@@ -2,6 +2,7 @@ import json
 import os
 import time
 import urllib.request
+from collections import namedtuple
 from datetime import date, timedelta
 from pathlib import Path
 from ryanair import Ryanair
@@ -32,6 +33,51 @@ ONCELIKLI_ULKELER = ["Belgium"]  # Brugge/Gent için Charleroi
 
 GIDIS_EN_GEC = "10:00"    # gidiş uçağı en geç bu saatte kalksın
 DONUS_EN_ERKEN = "18:00"  # dönüş uçağı en erken bu saatte kalksın
+
+# Açık uçlu geziler: bir şehre git, yakındaki başka bir şehirden dön.
+# Her çift iki yönde de aranır (Madrid'e git Sevilla'dan dön, ve tersi).
+# Dönüş Lublin'e yakın 7 havalimanından herhangi birine olabilir.
+# Bir şehrin birden fazla havalimanı varsa liste olarak yaz: ["CIA", "FCO"]
+# Mantık: Polonya'dan uçakla 1. şehre in, otobüsle/trenle yakındaki
+# 2. şehre geç (en fazla ~2,5 saat), orayı gezip uçakla Polonya'ya dön.
+# Her çift iki yönde de aranır. Birden fazla havalimanı varsa liste yaz.
+ACIK_UCLU_CIFTLER = [
+    # --- Belçika / Hollanda ---
+    (["CRL", "BRU"], "EIN"),       # Brüksel - Eindhoven, ~2 sa (arada Anvers)
+    ("EIN", ["AMS", "RTM"]),       # Eindhoven - Amsterdam/Rotterdam, ~1,5 sa
+    ("EIN", "MST"),                # Eindhoven - Maastricht, ~1 sa
+    ("NRN", "EIN"),                # Düsseldorf Weeze - Eindhoven, ~1 sa
+    # --- Avusturya / Slovakya ---
+    ("VIE", "BTS"),                # Viyana - Bratislava, ~1 sa
+    # --- İtalya ---
+    (["CIA", "FCO"], "NAP"),       # Roma - Napoli, ~2,5 sa
+    ("PSA", "BLQ"),                # Pisa - Bologna, ~2,5 sa (arada Floransa)
+    (["TSF", "VCE"], "BLQ"),       # Venedik - Bologna, ~2 sa
+    (["TSF", "VCE"], "VRN"),       # Venedik - Verona, ~1,5 sa
+    ("BGY", "VRN"),                # Milano Bergamo - Verona, ~1,5 sa (arada Garda Gölü)
+    ("BGY", "TRN"),                # Milano Bergamo - Torino, ~2 sa
+    ("PSA", "GOA"),                # Pisa - Cenova, ~2 sa (arada Cinque Terre)
+    ("BRI", "BDS"),                # Bari - Brindisi, ~1,5 sa (arada Polignano, Alberobello)
+    ("TPS", "PMO"),                # Trapani - Palermo, ~1,5 sa
+    (["TSF", "VCE"], "TRS"),       # Venedik - Trieste, ~2 sa
+    # --- Slovenya ---
+    ("TRS", "LJU"),                # Trieste - Ljubljana, ~1,5 sa
+    # --- Almanya ---
+    ("NRN", "CGN"),                # Düsseldorf Weeze - Köln, ~1,5 sa
+    ("BRE", "HAM"),                # Bremen - Hamburg, ~1,5 sa
+    ("NUE", "MUC"),                # Nürnberg - Münih, ~2 sa
+    ("FKB", "SXB"),                # Baden-Baden - Strazburg, ~1 sa
+    # --- Orta Avrupa ---
+    ("BTS", "BUD"),                # Bratislava - Budapeşte, ~2,5 sa
+    ("VIE", "BRQ"),                # Viyana - Brno, ~2 sa
+    ("SZG", "MUC"),                # Salzburg - Münih, ~2 sa
+    # --- İskandinavya ---
+    ("CPH", "MMX"),                # Kopenhag - Malmö, ~1 sa
+    # --- Hırvatistan ---
+    ("SPU", "ZAD"),                # Split - Zadar, ~2 sa
+]
+ACIK_UCLU_DONUS_EN_AZ = 2   # gidişten en az kaç gün sonra dönüş
+ACIK_UCLU_DONUS_EN_COK = 3  # gidişten en fazla kaç gün sonra dönüş
 
 BASLANGIC = date(2026, 11, 1)
 BITIS = date(2026, 12, 31)
@@ -91,6 +137,73 @@ while gun <= BITIS:
     gun += timedelta(days=1)
 
 
+# ---------- 1b. Açık uçlu geziler ----------
+Gezi = namedtuple("Gezi", "totalPrice outbound inbound")
+
+# Hangi havalimanına gidince hangisinden dönebiliriz
+def liste(x):
+    return [x] if isinstance(x, str) else list(x)
+
+
+eslesme = {}
+for a, b in ACIK_UCLU_CIFTLER:
+    for x in liste(a):
+        for y in liste(b):
+            eslesme.setdefault(x, set()).add(y)
+            eslesme.setdefault(y, set()).add(x)
+
+donus_onbellek = {}  # (havalimani, tarih) -> o gün Polonya'ya dönüş uçuşları
+
+
+def donusler(havalimani, tarih):
+    anahtar = (havalimani, tarih)
+    if anahtar not in donus_onbellek:
+        try:
+            ucuslar = api.get_cheapest_flights(
+                havalimani, tarih, tarih,
+                departure_time_from=DONUS_EN_ERKEN,
+                departure_time_to="23:59",
+                max_price=MAX_FIYAT,
+            )
+        except Exception as hata:
+            print(f"  donus {havalimani} {tarih}: hata ({hata})")
+            ucuslar = []
+        donus_onbellek[anahtar] = [u for u in ucuslar
+                                   if u.destination in KALKIS_HAVALIMANLARI]
+        time.sleep(0.4)
+    return donus_onbellek[anahtar]
+
+
+if ACIK_UCLU_CIFTLER:
+    gun = max(BASLANGIC, date.today() + timedelta(days=1))
+    while gun <= BITIS:
+        print(f"Acik uclu taraniyor: {gun}")
+        for kod in KALKIS_HAVALIMANLARI:
+            try:
+                gidisler = api.get_cheapest_flights(
+                    kod, gun, gun,
+                    departure_time_from="00:00",
+                    departure_time_to=GIDIS_EN_GEC,
+                    max_price=MAX_FIYAT,
+                )
+            except Exception as hata:
+                print(f"  {kod} gidis: hata ({hata})")
+                gidisler = []
+            time.sleep(0.4)
+
+            for git in gidisler:
+                for donus_yeri in eslesme.get(git.destination, []):
+                    for ek in range(ACIK_UCLU_DONUS_EN_AZ, ACIK_UCLU_DONUS_EN_COK + 1):
+                        for don in donusler(donus_yeri, gun + timedelta(days=ek)):
+                            toplam = round(git.price + don.price, 2)
+                            if toplam > MAX_FIYAT:
+                                continue
+                            anahtar = (git.flightNumber, git.departureTime,
+                                       don.flightNumber, don.departureTime)
+                            bulunanlar[anahtar] = Gezi(toplam, git, don)
+        gun += timedelta(days=1)
+
+
 # ---------- 2. Sırala, her yerden en fazla 3 tane al ----------
 def sira(g):
     oncelikli = ulke(g.outbound.destinationFull) in ONCELIKLI_ULKELER
@@ -100,7 +213,7 @@ def sira(g):
 sayac = {}
 sonuclar = []
 for g in sorted(bulunanlar.values(), key=sira):
-    yer = g.outbound.destinationFull
+    yer = (g.outbound.destination, g.inbound.origin)
     if sayac.get(yer, 0) < HER_YERDEN_MAX:
         sonuclar.append(g)
         sayac[yer] = sayac.get(yer, 0) + 1
@@ -149,7 +262,11 @@ for g, eski_fiyat in yeniler:
     else:
         fiyat = f"{g.totalPrice:.0f} € (önce {eski_fiyat:.0f} €) 📉"
 
-    baslik = f"{yildiz}{sehir(git.destinationFull)} - {fiyat}"
+    if git.destination == don.origin:
+        yer_adi = sehir(git.destinationFull)
+    else:
+        yer_adi = f"🔀 {sehir(git.destinationFull)} → {sehir(don.originFull)}"
+    baslik = f"{yildiz}{yer_adi} - {fiyat}"
     gidis = (f"Gidiş: {sehir(git.originFull)} ({git.origin}) → "
              f"{sehir(git.destinationFull)} ({git.destination})  "
              f"{git.departureTime:%d.%m %H:%M}")
