@@ -24,7 +24,7 @@ jobs:
       - run: python ucuslar.py
         env:
           NTFY_KONU: ${{ secrets.NTFY_KONU }}
-            - name: Hafizayi kaydet
+      - name: Hafizayi kaydet
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
