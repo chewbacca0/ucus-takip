@@ -339,6 +339,56 @@ def google_tara():
     return bulunan
 
 
+def google_detay(g):
+    """Bildirilecek bir gezi için havayolu adını ve uçuş saatlerini getirir."""
+    try:
+        from fli.models import (Airline, Airport, FlightSearchFilters,
+                                FlightSegment, MaxStops, PassengerInfo,
+                                SeatType, SortBy, TimeRestrictions, TripType)
+        from fli.search import SearchFlights
+        filtre = FlightSearchFilters(
+            trip_type=TripType.ROUND_TRIP,
+            passenger_info=PassengerInfo(adults=1),
+            flight_segments=[
+                FlightSegment(
+                    departure_airport=[[getattr(Airport, g["kalkis"]), 0]],
+                    arrival_airport=[[getattr(Airport, g["varis"]), 0]],
+                    travel_date=g["gidis"].isoformat(),
+                    time_restrictions=TimeRestrictions(
+                        earliest_departure=0,
+                        latest_departure=int(GIDIS_EN_GEC.split(":")[0])),
+                ),
+                FlightSegment(
+                    departure_airport=[[getattr(Airport, g["varis"]), 0]],
+                    arrival_airport=[[getattr(Airport, g["kalkis"]), 0]],
+                    travel_date=g["donus"].isoformat(),
+                    time_restrictions=TimeRestrictions(
+                        earliest_departure=int(DONUS_EN_ERKEN.split(":")[0]),
+                        latest_departure=23),
+                ),
+            ],
+            stops=MaxStops.NON_STOP,
+            seat_type=SeatType.ECONOMY,
+            airlines_exclude=[Airline.FR],
+            sort_by=SortBy.CHEAPEST,
+        )
+        sonuc = SearchFlights().search(filtre, top_n=1, currency="EUR")
+        time.sleep(1)
+        if not sonuc:
+            return None
+        git_u, don_u = sonuc[0][0], sonuc[0][-1]
+        git_l, don_l = git_u.legs[0], don_u.legs[0]
+        adlar = []
+        for leg in (git_l, don_l):
+            ad = leg.airline.value
+            if ad not in adlar:
+                adlar.append(ad)
+        return " / ".join(adlar), git_l, don_l
+    except Exception as hata:
+        print(f"  Google detay {g['kalkis']}-{g['varis']}: hata ({hata})")
+        return None
+
+
 google_bloklar = []
 saat = datetime.now(timezone.utc).hour
 google_zamani = (saat in GOOGLE_SAATLERI_UTC
@@ -369,12 +419,25 @@ if GOOGLE_ACIK and google_zamani:
             fiyat = f"{g['fiyat']} €"
         else:
             fiyat = f"{g['fiyat']} € (önce {eski['fiyat']} €) 📉"
+        detay = google_detay(g)
         soru = (f"Flights from {g['kalkis']} to {g['varis']} "
                 f"on {g['gidis']} through {g['donus']}")
         link = "https://www.google.com/travel/flights?q=" + urllib.parse.quote(soru)
+        if detay:
+            havayolu, git_l, don_l = detay
+            satirlar = (
+                f"Gidiş: {git_l.departure_airport.name} → {git_l.arrival_airport.name}  "
+                f"{git_l.departure_datetime:%d.%m %H:%M}\n"
+                f"Dönüş: {don_l.departure_airport.name} → {don_l.arrival_airport.name}  "
+                f"{don_l.departure_datetime:%d.%m %H:%M}"
+            )
+        else:
+            havayolu = "Wizz Air / diğer"
+            satirlar = f"Gidiş {g['gidis']:%d.%m}, dönüş {g['donus']:%d.%m}"
         google_bloklar.append(
-            f"{yildiz}✈️ {g['kalkis']} ⇄ {g['varis']} - {fiyat} (Wizz vb.)\n"
-            f"Gidiş {g['gidis']:%d.%m}, dönüş {g['donus']:%d.%m}\n"
+            f"🟪 {havayolu.upper()}\n"
+            f"{yildiz}{g['kalkis']} ⇄ {g['varis']} - {fiyat}\n"
+            f"{satirlar}\n"
             f"{link}"
         )
 else:
@@ -408,7 +471,7 @@ for g, eski_fiyat in yeniler:
     donus = (f"Dönüş: {sehir(don.originFull)} ({don.origin}) → "
              f"{sehir(don.destinationFull)} ({don.destination})  "
              f"{don.departureTime:%d.%m %H:%M}")
-    bloklar.append(baslik + "\n" + gidis + "\n" + donus)
+    bloklar.append("🟦 RYANAIR\n" + baslik + "\n" + gidis + "\n" + donus)
 
 bloklar = bloklar + google_bloklar
 
