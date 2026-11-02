@@ -1,7 +1,9 @@
 import json
 import os
 import time
+import urllib.parse
 import urllib.request
+from datetime import datetime, timezone
 from collections import namedtuple
 from datetime import date, timedelta
 from pathlib import Path
@@ -83,6 +85,25 @@ BASLANGIC = date(2026, 11, 1)
 BITIS = date(2026, 12, 31)
 MAX_FIYAT = 80       # gidiş-dönüş toplam, EUR
 HER_YERDEN_MAX = 3   # her destinasyondan en fazla kaç seçenek
+
+# ---- Google Flights (Wizz Air vb.) ----
+# Google "her yere" araması yapmaz, varışları tek tek yazıyoruz.
+# Ryanair'i yukarıdaki kısım zaten taradığı için Google'da hariç tutulur.
+GOOGLE_ACIK = True
+GOOGLE_GRUPLAR = [
+    {"varislar": ["CPH", "BLL", "ARN", "GOT", "MMX", "OSL", "TRF", "BGO",
+                  "VIE", "EIN", "AMS", "NCE"],
+     "geceler": [1]},           # 1-2 günlük (ertesi gün dönüş)
+    {"varislar": ["KEF", "CRL", "BRU",
+                  "BCN", "MAD", "AGP", "ALC", "VLC", "SVQ",
+                  "LIS", "OPO", "FAO",
+                  "DTM", "CGN", "HAM", "BER", "MUC"],
+     "geceler": [2, 3]},        # 3-4 günlük
+]
+GOOGLE_ONCELIKLI = ["CRL", "BRU"]
+# Google kısmı uzun sürdüğü için sadece bu UTC saatlerindeki
+# çalıştırmalarda yapılır (ücretsiz dakika hakkını aşmamak için)
+GOOGLE_SAATLERI_UTC = [0, 8]
 
 HAFIZA_DOSYASI = Path("bildirilenler.json")
 # ===========================================
@@ -245,6 +266,120 @@ for g in sonuclar:
         "tarih": g.outbound.departureTime.strftime("%Y-%m-%d"),
     }
 
+
+
+# ---------- 3b. Google Flights (Wizz Air vb.) ----------
+def google_tara():
+    from fli.models import (Airline, Airport, DateSearchFilters, FlightSegment,
+                            MaxStops, PassengerInfo, SeatType,
+                            TimeRestrictions, TripType)
+    from fli.search import SearchDates
+
+    gidis_saat = int(GIDIS_EN_GEC.split(":")[0])
+    donus_saat = int(DONUS_EN_ERKEN.split(":")[0])
+    arayici = SearchDates()
+    bas = max(BASLANGIC, date.today() + timedelta(days=1))
+    bulunan = {}
+
+    for grup in GOOGLE_GRUPLAR:
+        for kalkis in KALKIS_HAVALIMANLARI:
+            for varis in grup["varislar"]:
+                for gece in grup["geceler"]:
+                    bit = BITIS - timedelta(days=gece)
+                    if bit <= bas:
+                        continue
+                    try:
+                        filtre = DateSearchFilters(
+                            trip_type=TripType.ROUND_TRIP,
+                            passenger_info=PassengerInfo(adults=1),
+                            flight_segments=[
+                                FlightSegment(
+                                    departure_airport=[[getattr(Airport, kalkis), 0]],
+                                    arrival_airport=[[getattr(Airport, varis), 0]],
+                                    travel_date=bas.isoformat(),
+                                    time_restrictions=TimeRestrictions(
+                                        earliest_departure=0,
+                                        latest_departure=gidis_saat),
+                                ),
+                                FlightSegment(
+                                    departure_airport=[[getattr(Airport, varis), 0]],
+                                    arrival_airport=[[getattr(Airport, kalkis), 0]],
+                                    travel_date=(bas + timedelta(days=gece)).isoformat(),
+                                    time_restrictions=TimeRestrictions(
+                                        earliest_departure=donus_saat,
+                                        latest_departure=23),
+                                ),
+                            ],
+                            stops=MaxStops.NON_STOP,
+                            seat_type=SeatType.ECONOMY,
+                            airlines_exclude=[Airline.FR],
+                            from_date=bas.isoformat(),
+                            to_date=bit.isoformat(),
+                            duration=gece,
+                        )
+                        sonuc = arayici.search(filtre, currency="EUR") or []
+                    except Exception as hata:
+                        print(f"  Google {kalkis}-{varis}: hata ({hata})")
+                        time.sleep(2)
+                        continue
+                    for dp in sonuc:
+                        if dp.price is None or dp.price > MAX_FIYAT:
+                            continue
+                        gidis = dp.date[0].date()
+                        if len(dp.date) > 1:
+                            donus = dp.date[1].date()
+                        else:
+                            donus = gidis + timedelta(days=gece)
+                        anahtar = f"G_{kalkis}_{varis}_{gidis}_{donus}"
+                        bulunan[anahtar] = {"kalkis": kalkis, "varis": varis,
+                                            "gidis": gidis, "donus": donus,
+                                            "fiyat": round(dp.price)}
+                    print(f"Google {kalkis}-{varis} ({gece} gece): {len(sonuc)} tarih")
+                    time.sleep(1)
+    return bulunan
+
+
+google_bloklar = []
+saat = datetime.now(timezone.utc).hour
+google_zamani = (saat in GOOGLE_SAATLERI_UTC
+                 or os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch")
+if GOOGLE_ACIK and google_zamani:
+    print("\nGoogle Flights taraniyor...")
+    try:
+        g_bulunan = google_tara()
+    except ImportError:
+        print("flights kutuphanesi kurulu degil, Google atlandi.")
+        g_bulunan = {}
+
+    g_sayac = {}
+    for anahtar, g in sorted(g_bulunan.items(),
+                             key=lambda x: (x[1]["varis"] not in GOOGLE_ONCELIKLI,
+                                            x[1]["fiyat"])):
+        if g_sayac.get(g["varis"], 0) >= HER_YERDEN_MAX:
+            continue
+        g_sayac[g["varis"]] = g_sayac.get(g["varis"], 0) + 1
+
+        eski = hafiza.get(anahtar)
+        hafiza[anahtar] = {"fiyat": g["fiyat"], "tarih": g["gidis"].isoformat()}
+        if eski is not None and g["fiyat"] >= eski["fiyat"]:
+            continue
+
+        yildiz = "⭐ " if g["varis"] in GOOGLE_ONCELIKLI else ""
+        if eski is None:
+            fiyat = f"{g['fiyat']} €"
+        else:
+            fiyat = f"{g['fiyat']} € (önce {eski['fiyat']} €) 📉"
+        soru = (f"Flights from {g['kalkis']} to {g['varis']} "
+                f"on {g['gidis']} through {g['donus']}")
+        link = "https://www.google.com/travel/flights?q=" + urllib.parse.quote(soru)
+        google_bloklar.append(
+            f"{yildiz}✈️ {g['kalkis']} ⇄ {g['varis']} - {fiyat} (Wizz vb.)\n"
+            f"Gidiş {g['gidis']:%d.%m}, dönüş {g['donus']:%d.%m}\n"
+            f"{link}"
+        )
+else:
+    print("\nGoogle Flights bu calistirmada atlandi.")
+
 bugun = date.today().isoformat()
 hafiza = {k: v for k, v in hafiza.items() if v["tarih"] >= bugun}
 HAFIZA_DOSYASI.write_text(json.dumps(hafiza, indent=2), encoding="utf-8")
@@ -275,8 +410,10 @@ for g, eski_fiyat in yeniler:
              f"{don.departureTime:%d.%m %H:%M}")
     bloklar.append(baslik + "\n" + gidis + "\n" + donus)
 
+bloklar = bloklar + google_bloklar
+
 print("")
-print(f"Toplam {len(sonuclar)} gezi, {len(bloklar)} tanesi yeni ya da ucuzlamis.")
+print(f"Ryanair: {len(sonuclar)} gezi. Bildirilecek yeni/ucuzlamis: {len(bloklar)}")
 print("")
 print("\n\n".join(bloklar))
 
