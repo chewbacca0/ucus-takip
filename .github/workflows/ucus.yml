@@ -28,11 +28,23 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add bildirilenler.json
-          git diff --staged --quiet && exit 0
-          git commit -m "Bildirilen ucuslari guncelle"
-          for i in 1 2 3; do
-            git pull --rebase && git push && exit 0
+          cp bildirilenler.json "$RUNNER_TEMP/yeni.json"
+          for i in 1 2 3 4 5; do
+            git fetch origin main
+            git reset --hard origin/main
+            python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          yeni = json.loads(Path(os.environ["RUNNER_TEMP"], "yeni.json").read_text(encoding="utf-8"))
+          dosya = Path("bildirilenler.json")
+          eski = json.loads(dosya.read_text(encoding="utf-8")) if dosya.exists() else {}
+          eski.update(yeni)
+          dosya.write_text(json.dumps(eski, indent=2), encoding="utf-8")
+          PY
+            git add bildirilenler.json
+            git diff --staged --quiet && exit 0
+            git commit -m "Bildirilen ucuslari guncelle"
+            git push && exit 0
             sleep 5
           done
           exit 1
