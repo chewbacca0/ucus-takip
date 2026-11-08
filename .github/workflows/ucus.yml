@@ -2,7 +2,7 @@ name: Ucus Takip
 
 on:
   schedule:
-    - cron: "17 */8 * * *"   # 8 saatte bir
+    - cron: "17 6,16 * * *"   # günde 2 kez: Polonya saatiyle ~07:17 ve ~17:17
   workflow_dispatch:
 
 permissions:
