@@ -33,8 +33,23 @@ GRUPLAR = [
 HARIC_HAVALIMANLARI = ["FMM"]  # Memmingen
 ONCELIKLI_ULKELER = ["Belgium"]  # Brugge/Gent için Charleroi
 
-GIDIS_EN_GEC = "10:00"    # gidiş uçağı en geç bu saatte kalksın
-DONUS_EN_ERKEN = "18:00"  # dönüş uçağı en erken bu saatte kalksın
+# ---- Saat kuralları ----
+# Sabit "sabah git / akşam dön" yerine: orada geçirilen süre, ödenen
+# gece sayısına göre yeterliyse gezi kabul edilir.
+#   0 gece (günübirlik): en az 8 saat
+#   1 gece: en az 28 saat   (örn. 07:00 git, ertesi gün 11:00 dön)
+#   2 gece: en az 48 saat   (örn. 08:00 git, 2 gün sonra 08:00 dön)
+#   3 gece: en az 68 saat
+GIDIS_EN_GEC = "14:00"        # gidiş uçağı en geç bu saatte kalksın
+MIN_SAAT_GECESIZ = 8
+GECE_BASI_SAAT = 20
+
+# Ryanair her sorguda sadece en ucuz kombinasyonu verdiği için iki ayrı
+# saat aralığıyla soruyoruz: ideal (sabah git, akşam dön) ve esnek.
+SAAT_ARALIKLARI = [
+    {"git_en_gec": "10:00", "don_en_erken": "18:00"},   # ideal
+    {"git_en_gec": GIDIS_EN_GEC, "don_en_erken": "00:00"},  # esnek
+]
 
 # Açık uçlu geziler: bir şehre git, yakındaki başka bir şehirden dön.
 # Her çift iki yönde de aranır (Madrid'e git Sevilla'dan dön, ve tersi).
@@ -103,10 +118,24 @@ GOOGLE_GRUPLAR = [
 GOOGLE_ONCELIKLI = ["CRL", "BRU"]
 # Google kısmı uzun sürdüğü için sadece bu UTC saatlerindeki
 # çalıştırmalarda yapılır (ücretsiz dakika hakkını aşmamak için)
-GOOGLE_SAATLERI_UTC = [0, 8]
+GOOGLE_SAATLERI_UTC = [6, 16]
 
 HAFIZA_DOSYASI = Path("bildirilenler.json")
 # ===========================================
+
+
+def yeterli_mi(git_zaman, don_zaman):
+    """Orada geçen süre, gece sayısına göre yeterli mi?"""
+    gece = (don_zaman.date() - git_zaman.date()).days
+    saat = (don_zaman - git_zaman).total_seconds() / 3600
+    return saat >= MIN_SAAT_GECESIZ + GECE_BASI_SAAT * gece
+
+
+def sure_metni(git_zaman, don_zaman):
+    gece = (don_zaman.date() - git_zaman.date()).days
+    saat = round((don_zaman - git_zaman).total_seconds() / 3600)
+    gece_yazi = "günübirlik" if gece == 0 else f"{gece} gece konaklama"
+    return f"⏱ ~{saat} saat orada · {gece_yazi}"
 
 
 def ulke(tam_ad):
@@ -126,6 +155,7 @@ while gun <= BITIS:
     print(f"Taraniyor: {gun}")
     for kod in KALKIS_HAVALIMANLARI:
         for grup in GRUPLAR:
+          for aralik in SAAT_ARALIKLARI:
             try:
                 geziler = api.get_cheapest_return_flights(
                     kod,
@@ -133,8 +163,8 @@ while gun <= BITIS:
                     gun + timedelta(days=grup["donus_en_az"]),
                     gun + timedelta(days=grup["donus_en_cok"]),
                     outbound_departure_time_from="00:00",
-                    outbound_departure_time_to=GIDIS_EN_GEC,
-                    inbound_departure_time_from=DONUS_EN_ERKEN,
+                    outbound_departure_time_to=aralik["git_en_gec"],
+                    inbound_departure_time_from=aralik["don_en_erken"],
                     inbound_departure_time_to="23:59",
                     max_price=MAX_FIYAT,
                 )
@@ -143,6 +173,8 @@ while gun <= BITIS:
                 continue
 
             for g in geziler:
+                if not yeterli_mi(g.outbound.departureTime, g.inbound.departureTime):
+                    continue
                 varis = g.outbound.destination
                 if varis in HARIC_HAVALIMANLARI:
                     continue
@@ -182,7 +214,7 @@ def donusler(havalimani, tarih):
         try:
             ucuslar = api.get_cheapest_flights(
                 havalimani, tarih, tarih,
-                departure_time_from=DONUS_EN_ERKEN,
+                departure_time_from="00:00",
                 departure_time_to="23:59",
                 max_price=MAX_FIYAT,
             )
@@ -216,6 +248,8 @@ if ACIK_UCLU_CIFTLER:
                 for donus_yeri in eslesme.get(git.destination, []):
                     for ek in range(ACIK_UCLU_DONUS_EN_AZ, ACIK_UCLU_DONUS_EN_COK + 1):
                         for don in donusler(donus_yeri, gun + timedelta(days=ek)):
+                            if not yeterli_mi(git.departureTime, don.departureTime):
+                                continue
                             toplam = round(git.price + don.price, 2)
                             if toplam > MAX_FIYAT:
                                 continue
@@ -276,7 +310,7 @@ def google_tara():
     from fli.search import SearchDates
 
     gidis_saat = int(GIDIS_EN_GEC.split(":")[0])
-    donus_saat = int(DONUS_EN_ERKEN.split(":")[0])
+    donus_saat = 0
     arayici = SearchDates()
     bas = max(BASLANGIC, date.today() + timedelta(days=1))
     bulunan = {}
@@ -363,7 +397,7 @@ def google_detay(g):
                     arrival_airport=[[getattr(Airport, g["kalkis"]), 0]],
                     travel_date=g["donus"].isoformat(),
                     time_restrictions=TimeRestrictions(
-                        earliest_departure=int(DONUS_EN_ERKEN.split(":")[0]),
+                        earliest_departure=0,
                         latest_departure=23),
                 ),
             ],
@@ -423,13 +457,17 @@ if GOOGLE_ACIK and google_zamani:
         soru = (f"Flights from {g['kalkis']} to {g['varis']} "
                 f"on {g['gidis']} through {g['donus']}")
         link = "https://www.google.com/travel/flights?q=" + urllib.parse.quote(soru)
+        if detay and not yeterli_mi(detay[1].departure_datetime,
+                                    detay[2].departure_datetime):
+            continue  # saatler kötü, orada yeterince vakit yok
         if detay:
             havayolu, git_l, don_l = detay
             satirlar = (
                 f"Gidiş: {git_l.departure_airport.name} → {git_l.arrival_airport.name}  "
                 f"{git_l.departure_datetime:%d.%m %H:%M}\n"
                 f"Dönüş: {don_l.departure_airport.name} → {don_l.arrival_airport.name}  "
-                f"{don_l.departure_datetime:%d.%m %H:%M}"
+                f"{don_l.departure_datetime:%d.%m %H:%M}\n"
+                f"{sure_metni(git_l.departure_datetime, don_l.departure_datetime)}"
             )
         else:
             havayolu = "Wizz Air / diğer"
@@ -471,7 +509,8 @@ for g, eski_fiyat in yeniler:
     donus = (f"Dönüş: {sehir(don.originFull)} ({don.origin}) → "
              f"{sehir(don.destinationFull)} ({don.destination})  "
              f"{don.departureTime:%d.%m %H:%M}")
-    bloklar.append("🟦 RYANAIR\n" + baslik + "\n" + gidis + "\n" + donus)
+    sure = sure_metni(git.departureTime, don.departureTime)
+    bloklar.append("🟦 RYANAIR\n" + baslik + "\n" + gidis + "\n" + donus + "\n" + sure)
 
 bloklar = bloklar + google_bloklar
 
