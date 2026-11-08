@@ -116,9 +116,6 @@ GOOGLE_GRUPLAR = [
      "geceler": [2, 3]},        # 3-4 günlük
 ]
 GOOGLE_ONCELIKLI = ["CRL", "BRU"]
-# Google kısmı uzun sürdüğü için sadece bu UTC saatlerindeki
-# çalıştırmalarda yapılır (ücretsiz dakika hakkını aşmamak için)
-GOOGLE_SAATLERI_UTC = [6, 16]
 
 HAFIZA_DOSYASI = Path("bildirilenler.json")
 # ===========================================
@@ -314,6 +311,7 @@ def google_tara():
     arayici = SearchDates()
     bas = max(BASLANGIC, date.today() + timedelta(days=1))
     bulunan = {}
+    sayim = {"arama": 0, "hata": 0, "tarih": 0, "fiyat_uygun": 0}
 
     for grup in GOOGLE_GRUPLAR:
         for kalkis in KALKIS_HAVALIMANLARI:
@@ -351,14 +349,18 @@ def google_tara():
                             to_date=bit.isoformat(),
                             duration=gece,
                         )
+                        sayim["arama"] += 1
                         sonuc = arayici.search(filtre, currency="EUR") or []
                     except Exception as hata:
-                        print(f"  Google {kalkis}-{varis}: hata ({hata})")
+                        sayim["hata"] += 1
+                        print(f"  Google {kalkis}-{varis}: hata ({type(hata).__name__}: {hata})")
                         time.sleep(2)
                         continue
+                    sayim["tarih"] += len(sonuc)
                     for dp in sonuc:
                         if dp.price is None or dp.price > MAX_FIYAT:
                             continue
+                        sayim["fiyat_uygun"] += 1
                         gidis = dp.date[0].date()
                         if len(dp.date) > 1:
                             donus = dp.date[1].date()
@@ -370,6 +372,9 @@ def google_tara():
                                             "fiyat": round(dp.price)}
                     print(f"Google {kalkis}-{varis} ({gece} gece): {len(sonuc)} tarih")
                     time.sleep(1)
+    print(f"\nGOOGLE OZET: {sayim['arama']} arama, {sayim['hata']} hata, "
+          f"{sayim['tarih']} tarih bulundu, {sayim['fiyat_uygun']} tanesi "
+          f"{MAX_FIYAT} EUR altinda")
     return bulunan
 
 
@@ -424,10 +429,8 @@ def google_detay(g):
 
 
 google_bloklar = []
-saat = datetime.now(timezone.utc).hour
-google_zamani = (saat in GOOGLE_SAATLERI_UTC
-                 or os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch")
-if GOOGLE_ACIK and google_zamani:
+g_reddedilen = 0
+if GOOGLE_ACIK:
     print("\nGoogle Flights taraniyor...")
     try:
         g_bulunan = google_tara()
@@ -459,6 +462,7 @@ if GOOGLE_ACIK and google_zamani:
         link = "https://www.google.com/travel/flights?q=" + urllib.parse.quote(soru)
         if detay and not yeterli_mi(detay[1].departure_datetime,
                                     detay[2].departure_datetime):
+            g_reddedilen += 1
             continue  # saatler kötü, orada yeterince vakit yok
         if detay:
             havayolu, git_l, don_l = detay
@@ -478,8 +482,8 @@ if GOOGLE_ACIK and google_zamani:
             f"{satirlar}\n"
             f"{link}"
         )
-else:
-    print("\nGoogle Flights bu calistirmada atlandi.")
+    print(f"Google: {len(google_bloklar)} yeni gezi bildirilecek, "
+          f"{g_reddedilen} tanesi saat kuralina uymadigi icin elendi")
 
 bugun = date.today().isoformat()
 hafiza = {k: v for k, v in hafiza.items() if v["tarih"] >= bugun}
