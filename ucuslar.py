@@ -1,536 +1,756 @@
+"""Ucuz uçuş takip botu.
+
+Üç bölüm halinde bildirim gönderir:
+  1. RYANAIR      : gidiş-dönüş, tüm filtrelere uyan geziler
+  2. GOOGLE       : Wizz Air ve diğer havayolları (saatler esnek, uymayanlar ⚠️)
+  3. KÜÇÜK ŞEHİR  : bir şehre in, yakındaki başka şehirden dön (tüm havayolları)
+"""
 import json
 import os
 import time
 import urllib.parse
 import urllib.request
-from datetime import datetime, timezone
-from collections import namedtuple
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
+
 from ryanair import Ryanair
 
-# ================= AYARLAR =================
+# ======================= AYARLAR =======================
 NTFY_KONU = os.environ.get("NTFY_KONU")
 
 # Lublin'e yaklaşık 4-5 saat mesafedeki havalimanları
 KALKIS_HAVALIMANLARI = ["LUZ", "WMI", "WAW", "RZE", "KRK", "KTW", "LCJ"]
 
-# Her grup için: hangi ülkeler, dönüş gidişten kaç gün sonra olabilir
-# "ulkeler": o ülkedeki tüm havalimanları
-# "havalimanlari": sadece belirli havalimanları (ülkenin tamamı değil)
+BASLANGIC = date(2026, 11, 1)
+BITIS = date(2026, 12, 31)
+ONCELIKLI_AY = 11            # bu aydaki geziler her bölümde en üstte
+
+GIDIS_EN_GEC = "14:00"       # gidiş uçağı en geç bu saatte kalksın
+DONUS_EN_ERKEN = "17:00"     # dönüş uçağı en erken bu saatte kalksın
+MAX_FIYAT = 80               # gidiş-dönüş toplam, EUR
+HER_YERDEN_MAX = 3           # her yerden en fazla kaç seçenek
+
+# ---- 1. Ryanair gidiş-dönüş ----
+# "ulkeler": o ülkedeki tüm havalimanları, "havalimanlari": sadece bunlar
+# "donus_en_az/en_cok": dönüş gidişten kaç gün sonra (0 = aynı gün)
 GRUPLAR = [
     {"ad": "Kisa (1-2 gun)",
      "ulkeler": ["Denmark", "Sweden", "Norway", "Austria", "Netherlands"],
-     "havalimanlari": ["NCE"],  # Nice (Fransa'nın geri kalanı hariç)
+     "havalimanlari": ["NCE"],
      "donus_en_az": 0, "donus_en_cok": 1},
     {"ad": "Uzun (3-4 gun)",
      "ulkeler": ["Spain", "Portugal", "Germany", "Iceland", "Belgium"],
      "havalimanlari": [],
      "donus_en_az": 2, "donus_en_cok": 3},
 ]
+HARIC_HAVALIMANLARI = ["FMM"]      # gidiş-dönüşte istenmeyenler (Memmingen)
+ONCELIKLI_ULKELER = ["Belgium"]    # Brugge/Gent için Charleroi
 
-# Hiçbir grupta istenmeyen havalimanları
-HARIC_HAVALIMANLARI = ["FMM"]  # Memmingen
-ONCELIKLI_ULKELER = ["Belgium"]  # Brugge/Gent için Charleroi
-
-# ---- Saat kuralları ----
-# Sabit "sabah git / akşam dön" yerine: orada geçirilen süre, ödenen
-# gece sayısına göre yeterliyse gezi kabul edilir.
-#   0 gece (günübirlik): en az 8 saat
-#   1 gece: en az 28 saat   (örn. 07:00 git, ertesi gün 11:00 dön)
-#   2 gece: en az 48 saat   (örn. 08:00 git, 2 gün sonra 08:00 dön)
-#   3 gece: en az 68 saat
-GIDIS_EN_GEC = "14:00"        # gidiş uçağı en geç bu saatte kalksın
-MIN_SAAT_GECESIZ = 8
-GECE_BASI_SAAT = 20
-
-# Ryanair her sorguda sadece en ucuz kombinasyonu verdiği için iki ayrı
-# saat aralığıyla soruyoruz: ideal (sabah git, akşam dön) ve esnek.
-SAAT_ARALIKLARI = [
-    {"git_en_gec": "10:00", "don_en_erken": "18:00"},   # ideal
-    {"git_en_gec": GIDIS_EN_GEC, "don_en_erken": "00:00"},  # esnek
-]
-
-# Açık uçlu geziler: bir şehre git, yakındaki başka bir şehirden dön.
-# Her çift iki yönde de aranır (Madrid'e git Sevilla'dan dön, ve tersi).
-# Dönüş Lublin'e yakın 7 havalimanından herhangi birine olabilir.
-# Bir şehrin birden fazla havalimanı varsa liste olarak yaz: ["CIA", "FCO"]
-# Mantık: Polonya'dan uçakla 1. şehre in, otobüsle/trenle yakındaki
-# 2. şehre geç (en fazla ~2,5 saat), orayı gezip uçakla Polonya'ya dön.
-# Her çift iki yönde de aranır. Birden fazla havalimanı varsa liste yaz.
-ACIK_UCLU_CIFTLER = [
-    # --- Belçika / Hollanda ---
-    (["CRL", "BRU"], "EIN"),       # Brüksel - Eindhoven, ~2 sa (arada Anvers)
-    ("EIN", ["AMS", "RTM"]),       # Eindhoven - Amsterdam/Rotterdam, ~1,5 sa
-    ("EIN", "MST"),                # Eindhoven - Maastricht, ~1 sa
-    ("NRN", "EIN"),                # Düsseldorf Weeze - Eindhoven, ~1 sa
-    # --- Avusturya / Slovakya ---
-    ("VIE", "BTS"),                # Viyana - Bratislava, ~1 sa
-    # --- İtalya ---
-    (["CIA", "FCO"], "NAP"),       # Roma - Napoli, ~2,5 sa
-    ("PSA", "BLQ"),                # Pisa - Bologna, ~2,5 sa (arada Floransa)
-    (["TSF", "VCE"], "BLQ"),       # Venedik - Bologna, ~2 sa
-    (["TSF", "VCE"], "VRN"),       # Venedik - Verona, ~1,5 sa
-    ("BGY", "VRN"),                # Milano Bergamo - Verona, ~1,5 sa (arada Garda Gölü)
-    ("BGY", "TRN"),                # Milano Bergamo - Torino, ~2 sa
-    ("PSA", "GOA"),                # Pisa - Cenova, ~2 sa (arada Cinque Terre)
-    ("BRI", "BDS"),                # Bari - Brindisi, ~1,5 sa (arada Polignano, Alberobello)
-    ("TPS", "PMO"),                # Trapani - Palermo, ~1,5 sa
-    (["TSF", "VCE"], "TRS"),       # Venedik - Trieste, ~2 sa
-    # --- Slovenya ---
-    ("TRS", "LJU"),                # Trieste - Ljubljana, ~1,5 sa
-    # --- Almanya ---
-    ("NRN", "CGN"),                # Düsseldorf Weeze - Köln, ~1,5 sa
-    ("BRE", "HAM"),                # Bremen - Hamburg, ~1,5 sa
-    ("NUE", "MUC"),                # Nürnberg - Münih, ~2 sa
-    ("FKB", "SXB"),                # Baden-Baden - Strazburg, ~1 sa
-    # --- Orta Avrupa ---
-    ("BTS", "BUD"),                # Bratislava - Budapeşte, ~2,5 sa
-    ("VIE", "BRQ"),                # Viyana - Brno, ~2 sa
-    ("SZG", "MUC"),                # Salzburg - Münih, ~2 sa
-    # --- İskandinavya ---
-    ("CPH", "MMX"),                # Kopenhag - Malmö, ~1 sa
-    # --- Hırvatistan ---
-    ("SPU", "ZAD"),                # Split - Zadar, ~2 sa
-]
-ACIK_UCLU_DONUS_EN_AZ = 2   # gidişten en az kaç gün sonra dönüş
-ACIK_UCLU_DONUS_EN_COK = 3  # gidişten en fazla kaç gün sonra dönüş
-
-BASLANGIC = date(2026, 11, 1)
-BITIS = date(2026, 12, 31)
-MAX_FIYAT = 80       # gidiş-dönüş toplam, EUR
-HER_YERDEN_MAX = 3   # her destinasyondan en fazla kaç seçenek
-
-# ---- Google Flights (Wizz Air vb.) ----
-# Google "her yere" araması yapmaz, varışları tek tek yazıyoruz.
-# Ryanair'i yukarıdaki kısım zaten taradığı için Google'da hariç tutulur.
+# ---- 2. Google Flights (Wizz Air vb., Ryanair hariç) ----
 GOOGLE_ACIK = True
 GOOGLE_GRUPLAR = [
     {"varislar": ["CPH", "BLL", "ARN", "GOT", "MMX", "OSL", "TRF", "BGO",
                   "VIE", "EIN", "AMS", "NCE"],
-     "geceler": [1]},           # 1-2 günlük (ertesi gün dönüş)
+     "geceler": [1]},
     {"varislar": ["KEF", "CRL", "BRU",
                   "BCN", "MAD", "AGP", "ALC", "VLC", "SVQ",
                   "LIS", "OPO", "FAO",
                   "DTM", "CGN", "HAM", "BER", "MUC"],
-     "geceler": [2, 3]},        # 3-4 günlük
+     "geceler": [2, 3]},
 ]
 GOOGLE_ONCELIKLI = ["CRL", "BRU"]
 
+# ---- 3. Küçük şehir rotaları (açık uçlu) ----
+# Bir şehre in, otobüs/trenle yakındaki şehre geç, oradan Polonya'ya dön.
+# Her rota iki yönde de aranır. Birden fazla havalimanı varsa liste yaz.
+KUCUK_SEHIR_MAX_FIYAT = 85   # iki tek yön biletin toplamı, EUR
+KUCUK_SEHIR_DONUS_EN_AZ = 2  # 3-4 günlük gezi: dönüş 2-3 gün sonra
+KUCUK_SEHIR_DONUS_EN_COK = 3
+KUCUK_SEHIR_ROTALARI = [
+    # --- Almanya ---
+    ("FMM", "MUC", "~1,5 sa · arada Neuschwanstein, Füssen"),
+    ("FMM", "STR", "~2 sa · arada Ulm"),
+    ("FMM", "SZG", "~3 sa · Alpler üzerinden"),
+    ("NRN", "CGN", "~1,5 sa"),
+    ("NRN", "DUS", "~1 sa"),
+    ("NRN", "DTM", "~1,5 sa"),
+    ("HHN", "FRA", "~1,5 sa · Ren vadisi"),
+    ("HHN", "CGN", "~2 sa"),
+    ("BRE", "HAM", "~1,5 sa"),
+    ("NUE", "MUC", "~1,5 sa"),
+    ("FKB", "STR", "~1 sa · arada Kara Orman"),
+    ("FKB", "SXB", "~1 sa"),
+    ("LEJ", "BER", "~1,5 sa"),
+    ("LEJ", "DRS", "~1 sa"),
+    ("DTM", "CGN", "~1 sa"),
+    # --- Hollanda / Belçika / Lüksemburg ---
+    ("NRN", "EIN", "~1 sa · arada Nijmegen"),
+    ("NRN", "AMS", "~2 sa"),
+    ("EIN", ["CRL", "BRU"], "~2 sa · arada Anvers, Gent"),
+    ("EIN", ["AMS", "RTM"], "~1,5 sa · arada Utrecht, Delft, Lahey"),
+    ("MST", ["CRL", "BRU"], "~1,5 sa · arada Liège"),
+    ("MST", "CGN", "~1,5 sa · arada Aachen"),
+    ("CRL", "BRU", "~1 sa · arada Gent, Brugge"),
+    ("CRL", "LUX", "~2,5 sa"),
+    # --- İtalya ---
+    ("BGY", "VRN", "~1,5 sa · arada Garda Gölü"),
+    ("BGY", ["VCE", "TSF"], "~3 sa · arada Verona"),
+    ("BGY", "TRN", "~2 sa"),
+    ("BGY", "MXP", "~1 sa · arada Como Gölü"),
+    (["TSF", "VCE"], "BLQ", "~2 sa · arada Padova"),
+    (["TSF", "VCE"], "TRS", "~2 sa"),
+    ("TRS", "LJU", "~1,5 sa"),
+    ("PSA", "BLQ", "~2,5 sa · arada Floransa"),
+    ("PSA", "GOA", "~2 sa · arada Cinque Terre"),
+    ("PSA", ["CIA", "FCO"], "~3 sa · arada Siena"),
+    ("BLQ", "AOI", "~2 sa · Adriyatik sahili"),
+    ("PSR", ["CIA", "FCO"], "~2,5 sa"),
+    (["CIA", "FCO"], "NAP", "~2,5 sa · arada Pompeii"),
+    ("NAP", "BRI", "~3 sa · arada Matera"),
+    ("BRI", "BDS", "~1,5 sa · arada Polignano, Alberobello"),
+    ("TPS", "PMO", "~1,5 sa"),
+    ("CTA", "PMO", "~2,5 sa"),
+    # --- Fransa ---
+    ("BVA", "LIL", "~2 sa · Paris üzerinden"),
+    ("BVA", "CRL", "~3,5 sa · Paris/Lille üzerinden"),
+    ("NCE", "MRS", "~2,5 sa · arada Cannes"),
+    ("NCE", "GOA", "~3 sa · arada Monako, Sanremo"),
+    ("LYS", "GVA", "~2 sa"),
+    ("LYS", "GNB", "~1 sa"),
+    ("MRS", "MPL", "~2 sa · arada Arles, Nîmes"),
+    ("TLS", "CCF", "~1 sa"),
+    ("CCF", "MPL", "~1,5 sa"),
+    ("CCF", "GRO", "~3 sa"),
+    ("BOD", "BIQ", "~2 sa · Biarritz"),
+    # --- İspanya ---
+    ("GRO", "BCN", "~1,5 sa · arada Figueres, Costa Brava"),
+    ("REU", "BCN", "~1,5 sa · arada Tarragona"),
+    ("ZAZ", "BCN", "~1,5 sa"),
+    ("BCN", "VLC", "~3 sa"),
+    ("MAD", "VLC", "~2 sa"),
+    ("MAD", "SVQ", "~2,5 sa · arada Córdoba"),
+    ("VLC", "ALC", "~2 sa"),
+    ("ALC", "RMU", "~1 sa"),
+    ("SVQ", "AGP", "~2,5 sa"),
+    ("AGP", "GRX", "~1,5 sa · Elhamra"),
+    ("SDR", "BIO", "~1 sa"),
+    ("BIO", "EAS", "~1 sa · San Sebastián"),
+    # --- Bonus ---
+    ("OPO", "LIS", "~3 sa · arada Coimbra"),
+    ("FAO", "SVQ", "~2,5 sa"),
+    ("VIE", "BTS", "~1 sa"),
+    ("VIE", "BRQ", "~2 sa"),
+    ("BTS", "BUD", "~2,5 sa"),
+    ("SZG", "MUC", "~2 sa"),
+    ("CPH", "MMX", "~1 sa"),
+    ("SPU", "ZAD", "~2 sa"),
+]
+
+# Bildirimde gösterilecek kısa şehir adları
+SEHIR = {
+    "LUZ": "Lublin", "WMI": "Varşova Modlin", "WAW": "Varşova", "RZE": "Rzeszów",
+    "KRK": "Kraków", "KTW": "Katowice", "LCJ": "Łódź",
+    "FMM": "Memmingen", "MUC": "Münih", "STR": "Stuttgart", "SZG": "Salzburg",
+    "NRN": "Weeze", "CGN": "Köln", "DUS": "Düsseldorf", "DTM": "Dortmund",
+    "HHN": "Frankfurt-Hahn", "FRA": "Frankfurt", "BRE": "Bremen", "HAM": "Hamburg",
+    "NUE": "Nürnberg", "FKB": "Baden-Baden", "SXB": "Strazburg", "LEJ": "Leipzig",
+    "BER": "Berlin", "DRS": "Dresden", "EIN": "Eindhoven", "AMS": "Amsterdam",
+    "RTM": "Rotterdam", "MST": "Maastricht", "CRL": "Brüksel Charleroi",
+    "BRU": "Brüksel", "LUX": "Lüksemburg", "BGY": "Bergamo", "VRN": "Verona",
+    "VCE": "Venedik", "TSF": "Venedik Treviso", "TRN": "Torino",
+    "MXP": "Milano Malpensa", "BLQ": "Bologna", "TRS": "Trieste",
+    "LJU": "Ljubljana", "PSA": "Pisa", "GOA": "Cenova", "CIA": "Roma Ciampino",
+    "FCO": "Roma", "AOI": "Ancona", "PSR": "Pescara", "NAP": "Napoli",
+    "BRI": "Bari", "BDS": "Brindisi", "TPS": "Trapani", "PMO": "Palermo",
+    "CTA": "Katanya", "BVA": "Paris Beauvais", "LIL": "Lille", "NCE": "Nice",
+    "MRS": "Marsilya", "LYS": "Lyon", "GVA": "Cenevre", "GNB": "Grenoble",
+    "MPL": "Montpellier", "TLS": "Toulouse", "CCF": "Carcassonne",
+    "BOD": "Bordeaux", "BIQ": "Biarritz", "GRO": "Girona", "BCN": "Barselona",
+    "REU": "Reus", "ZAZ": "Zaragoza", "VLC": "Valensiya", "MAD": "Madrid",
+    "SVQ": "Sevilla", "ALC": "Alicante", "RMU": "Murcia", "AGP": "Malaga",
+    "GRX": "Granada", "SDR": "Santander", "BIO": "Bilbao", "EAS": "San Sebastián",
+    "OPO": "Porto", "LIS": "Lizbon", "FAO": "Faro", "VIE": "Viyana",
+    "BTS": "Bratislava", "BRQ": "Brno", "BUD": "Budapeşte", "CPH": "Kopenhag",
+    "MMX": "Malmö", "SPU": "Split", "ZAD": "Zadar", "KEF": "Reykjavík",
+    "BLL": "Billund", "ARN": "Stockholm", "GOT": "Göteborg", "OSL": "Oslo",
+    "TRF": "Oslo Torp", "BGO": "Bergen",
+}
+
 HAFIZA_DOSYASI = Path("bildirilenler.json")
-# ===========================================
+MAX_MESAJ_BAYT = 3800        # ntfy 4096 baytın üstünü dosya olarak gönderir
+# =======================================================
 
 
-def yeterli_mi(git_zaman, don_zaman):
-    """Orada geçen süre, gece sayısına göre yeterli mi?"""
-    gece = (don_zaman.date() - git_zaman.date()).days
-    saat = (don_zaman - git_zaman).total_seconds() / 3600
-    return saat >= MIN_SAAT_GECESIZ + GECE_BASI_SAAT * gece
+def ad(kod):
+    return SEHIR.get(kod, kod)
 
 
-def sure_metni(git_zaman, don_zaman):
-    gece = (don_zaman.date() - git_zaman.date()).days
-    saat = round((don_zaman - git_zaman).total_seconds() / 3600)
-    gece_yazi = "günübirlik" if gece == 0 else f"{gece} gece konaklama"
-    return f"⏱ ~{saat} saat orada · {gece_yazi}"
+def liste(x):
+    return [x] if isinstance(x, str) else list(x)
+
+
+def saat_int(metin):
+    return int(metin.split(":")[0])
 
 
 def ulke(tam_ad):
     return tam_ad.split(", ")[-1]
 
 
-def sehir(tam_ad):
+def kisa(tam_ad):
     return tam_ad.split(", ")[0]
 
 
-# ---------- 1. Tara ----------
-api = Ryanair(currency="EUR")
-bulunanlar = {}
-
-gun = max(BASLANGIC, date.today() + timedelta(days=1))
-while gun <= BITIS:
-    print(f"Taraniyor: {gun}")
-    for kod in KALKIS_HAVALIMANLARI:
-        for grup in GRUPLAR:
-          for aralik in SAAT_ARALIKLARI:
-            try:
-                geziler = api.get_cheapest_return_flights(
-                    kod,
-                    gun, gun,
-                    gun + timedelta(days=grup["donus_en_az"]),
-                    gun + timedelta(days=grup["donus_en_cok"]),
-                    outbound_departure_time_from="00:00",
-                    outbound_departure_time_to=aralik["git_en_gec"],
-                    inbound_departure_time_from=aralik["don_en_erken"],
-                    inbound_departure_time_to="23:59",
-                    max_price=MAX_FIYAT,
-                )
-            except Exception as hata:
-                print(f"  {kod} / {grup['ad']}: hata ({hata})")
-                continue
-
-            for g in geziler:
-                if not yeterli_mi(g.outbound.departureTime, g.inbound.departureTime):
-                    continue
-                varis = g.outbound.destination
-                if varis in HARIC_HAVALIMANLARI:
-                    continue
-                if (ulke(g.outbound.destinationFull) not in grup["ulkeler"]
-                        and varis not in grup["havalimanlari"]):
-                    continue
-                if g.totalPrice > MAX_FIYAT:
-                    continue
-                anahtar = (g.outbound.flightNumber, g.outbound.departureTime,
-                           g.inbound.flightNumber, g.inbound.departureTime)
-                bulunanlar[anahtar] = g
-            time.sleep(0.4)
-    gun += timedelta(days=1)
+def nm(kod, tam_ad):
+    """Türkçe kısa ad varsa onu, yoksa Ryanair'in verdiği adı kullan."""
+    return SEHIR.get(kod, kisa(tam_ad))
 
 
-# ---------- 1b. Açık uçlu geziler ----------
-Gezi = namedtuple("Gezi", "totalPrice outbound inbound")
-
-# Hangi havalimanına gidince hangisinden dönebiliriz
-def liste(x):
-    return [x] if isinstance(x, str) else list(x)
+def bas_tarihi():
+    return max(BASLANGIC, date.today() + timedelta(days=1))
 
 
-eslesme = {}
-for a, b in ACIK_UCLU_CIFTLER:
-    for x in liste(a):
-        for y in liste(b):
-            eslesme.setdefault(x, set()).add(y)
-            eslesme.setdefault(y, set()).add(x)
-
-donus_onbellek = {}  # (havalimani, tarih) -> o gün Polonya'ya dönüş uçuşları
-
-
-def donusler(havalimani, tarih):
-    anahtar = (havalimani, tarih)
-    if anahtar not in donus_onbellek:
-        try:
-            ucuslar = api.get_cheapest_flights(
-                havalimani, tarih, tarih,
-                departure_time_from="00:00",
-                departure_time_to="23:59",
-                max_price=MAX_FIYAT,
-            )
-        except Exception as hata:
-            print(f"  donus {havalimani} {tarih}: hata ({hata})")
-            ucuslar = []
-        donus_onbellek[anahtar] = [u for u in ucuslar
-                                   if u.destination in KALKIS_HAVALIMANLARI]
-        time.sleep(0.4)
-    return donus_onbellek[anahtar]
-
-
-if ACIK_UCLU_CIFTLER:
-    gun = max(BASLANGIC, date.today() + timedelta(days=1))
+def gunler():
+    gun = bas_tarihi()
     while gun <= BITIS:
-        print(f"Acik uclu taraniyor: {gun}")
+        yield gun
+        gun += timedelta(days=1)
+
+
+def ucus(havayolu, kalkis, kalkis_ad, varis, varis_ad, zaman):
+    return {"havayolu": havayolu, "kalkis": kalkis, "kalkis_ad": kalkis_ad,
+            "varis": varis, "varis_ad": varis_ad, "zaman": zaman}
+
+
+def saat_uyarilari(gidis, donus):
+    """Google bölümleri için: saat kuralına uymayanları işaretle."""
+    u = {}
+    if gidis["zaman"] and gidis["zaman"].strftime("%H:%M") > GIDIS_EN_GEC:
+        u["gidis"] = "⚠️ geç gidiş"
+    if donus["zaman"] and donus["zaman"].strftime("%H:%M") < DONUS_EN_ERKEN:
+        u["donus"] = "⚠️ erken dönüş"
+    return u
+
+
+def sirala(geziler, oncelikli=lambda g: False):
+    return sorted(geziler, key=lambda g: (g["tarih"].month != ONCELIKLI_AY,
+                                          not oncelikli(g), g["fiyat"]))
+
+
+def her_yerden_sinirla(geziler, yer):
+    sayac, sonuc = {}, []
+    for g in geziler:
+        k = yer(g)
+        if sayac.get(k, 0) < HER_YERDEN_MAX:
+            sonuc.append(g)
+            sayac[k] = sayac.get(k, 0) + 1
+    return sonuc
+
+
+# ============ 1. RYANAIR GİDİŞ-DÖNÜŞ ============
+api = Ryanair(currency="EUR")
+
+
+def ryanair_gidis_donus():
+    bulunan = {}
+    for gun in gunler():
+        print(f"Ryanair taraniyor: {gun}")
+        for kod in KALKIS_HAVALIMANLARI:
+            for grup in GRUPLAR:
+                try:
+                    geziler = api.get_cheapest_return_flights(
+                        kod, gun, gun,
+                        gun + timedelta(days=grup["donus_en_az"]),
+                        gun + timedelta(days=grup["donus_en_cok"]),
+                        outbound_departure_time_from="00:00",
+                        outbound_departure_time_to=GIDIS_EN_GEC,
+                        inbound_departure_time_from=DONUS_EN_ERKEN,
+                        inbound_departure_time_to="23:59",
+                        max_price=MAX_FIYAT,
+                    )
+                except Exception as hata:
+                    print(f"  {kod} / {grup['ad']}: hata ({hata})")
+                    continue
+                for t in geziler:
+                    git, don = t.outbound, t.inbound
+                    if git.destination in HARIC_HAVALIMANLARI:
+                        continue
+                    if (ulke(git.destinationFull) not in grup["ulkeler"]
+                            and git.destination not in grup["havalimanlari"]):
+                        continue
+                    if t.totalPrice > MAX_FIYAT:
+                        continue
+                    anahtar = (f"R_{git.origin}_{git.destination}_"
+                               f"{git.departureTime:%Y-%m-%dT%H:%M}_"
+                               f"{don.departureTime:%Y-%m-%dT%H:%M}")
+                    bulunan[anahtar] = {
+                        "anahtar": anahtar, "bolum": "ryanair",
+                        "fiyat": round(t.totalPrice), "tarih": git.departureTime.date(),
+                        "baslik": nm(git.destination, git.destinationFull),
+                        "oncelikli": ulke(git.destinationFull) in ONCELIKLI_ULKELER,
+                        "yer": git.destination,
+                        "gidis": ucus("Ryanair", git.origin, nm(git.origin, git.originFull),
+                                      git.destination, nm(git.destination, git.destinationFull),
+                                      git.departureTime),
+                        "donus": ucus("Ryanair", don.origin, nm(don.origin, don.originFull),
+                                      don.destination, nm(don.destination, don.destinationFull),
+                                      don.departureTime),
+                    }
+                time.sleep(0.4)
+    geziler = sirala(bulunan.values(), lambda g: g["oncelikli"])
+    return her_yerden_sinirla(geziler, lambda g: g["yer"])
+
+
+# ============ 3a. KÜÇÜK ŞEHİR — RYANAIR ============
+def eslesme_tablosu():
+    """Hangi havalimanına inince hangisinden dönülebilir + rota notu."""
+    tablo = {}
+    for a, b, notu in KUCUK_SEHIR_ROTALARI:
+        for x in liste(a):
+            for y in liste(b):
+                tablo.setdefault(x, {})[y] = notu
+                tablo.setdefault(y, {})[x] = notu
+    return tablo
+
+
+ESLESME = eslesme_tablosu()
+
+
+def kucuk_anahtar(gidis_varis, donus_kalkis, gidis_tarih, donus_tarih):
+    return f"K_{gidis_varis}_{donus_kalkis}_{gidis_tarih}_{donus_tarih}"
+
+
+def kucuk_gezi(anahtar, fiyat, gidis, donus):
+    return {
+        "anahtar": anahtar, "bolum": "kucuk", "fiyat": round(fiyat),
+        "tarih": gidis["zaman"].date(),
+        "baslik": f"🔀 {ad(gidis['varis'])} → {ad(donus['kalkis'])}",
+        "yer": (gidis["varis"], donus["kalkis"]),
+        "not": f"🚌 {ad(gidis['varis'])} ↔ {ad(donus['kalkis'])} "
+               f"{ESLESME[gidis['varis']][donus['kalkis']]}",
+        "gidis": gidis, "donus": donus,
+    }
+
+
+def ryanair_kucuk_sehir():
+    onbellek = {}
+
+    def donusler(havalimani, tarih):
+        k = (havalimani, tarih)
+        if k not in onbellek:
+            try:
+                ucuslar = api.get_cheapest_flights(
+                    havalimani, tarih, tarih,
+                    departure_time_from=DONUS_EN_ERKEN, departure_time_to="23:59",
+                    max_price=KUCUK_SEHIR_MAX_FIYAT)
+            except Exception as hata:
+                print(f"  donus {havalimani} {tarih}: hata ({hata})")
+                ucuslar = []
+            onbellek[k] = [u for u in ucuslar if u.destination in KALKIS_HAVALIMANLARI]
+            time.sleep(0.4)
+        return onbellek[k]
+
+    bulunan = {}
+    for gun in gunler():
+        print(f"Kucuk sehir (Ryanair) taraniyor: {gun}")
         for kod in KALKIS_HAVALIMANLARI:
             try:
                 gidisler = api.get_cheapest_flights(
                     kod, gun, gun,
-                    departure_time_from="00:00",
-                    departure_time_to=GIDIS_EN_GEC,
-                    max_price=MAX_FIYAT,
-                )
+                    departure_time_from="00:00", departure_time_to=GIDIS_EN_GEC,
+                    max_price=KUCUK_SEHIR_MAX_FIYAT)
             except Exception as hata:
                 print(f"  {kod} gidis: hata ({hata})")
                 gidisler = []
             time.sleep(0.4)
-
             for git in gidisler:
-                for donus_yeri in eslesme.get(git.destination, []):
-                    for ek in range(ACIK_UCLU_DONUS_EN_AZ, ACIK_UCLU_DONUS_EN_COK + 1):
+                for donus_yeri in ESLESME.get(git.destination, {}):
+                    for ek in range(KUCUK_SEHIR_DONUS_EN_AZ, KUCUK_SEHIR_DONUS_EN_COK + 1):
                         for don in donusler(donus_yeri, gun + timedelta(days=ek)):
-                            if not yeterli_mi(git.departureTime, don.departureTime):
+                            toplam = git.price + don.price
+                            if toplam > KUCUK_SEHIR_MAX_FIYAT:
                                 continue
-                            toplam = round(git.price + don.price, 2)
-                            if toplam > MAX_FIYAT:
+                            anahtar = kucuk_anahtar(git.destination, don.origin,
+                                                    git.departureTime.date(),
+                                                    don.departureTime.date())
+                            eski = bulunan.get(anahtar)
+                            if eski and eski["fiyat"] <= toplam:
                                 continue
-                            anahtar = (git.flightNumber, git.departureTime,
-                                       don.flightNumber, don.departureTime)
-                            bulunanlar[anahtar] = Gezi(toplam, git, don)
-        gun += timedelta(days=1)
+                            bulunan[anahtar] = kucuk_gezi(
+                                anahtar, toplam,
+                                ucus("Ryanair", git.origin, nm(git.origin, git.originFull),
+                                     git.destination, nm(git.destination, git.destinationFull),
+                                     git.departureTime),
+                                ucus("Ryanair", don.origin, nm(don.origin, don.originFull),
+                                     don.destination, nm(don.destination, don.destinationFull),
+                                     don.departureTime))
+    return bulunan
 
 
-# ---------- 2. Sırala, her yerden en fazla 3 tane al ----------
-def sira(g):
-    oncelikli = ulke(g.outbound.destinationFull) in ONCELIKLI_ULKELER
-    return (not oncelikli, g.totalPrice)
+# ============ 2 + 3b. GOOGLE FLIGHTS ============
+G_SAYIM = {"arama": 0, "hata": 0, "tarih": 0}
 
 
-sayac = {}
-sonuclar = []
-for g in sorted(bulunanlar.values(), key=sira):
-    yer = (g.outbound.destination, g.inbound.origin)
-    if sayac.get(yer, 0) < HER_YERDEN_MAX:
-        sonuclar.append(g)
-        sayac[yer] = sayac.get(yer, 0) + 1
+def google_modulleri():
+    from fli import models, search
+    return models, search
 
 
-# ---------- 3. Hafızayla karşılaştır ----------
+def g_segment(models, kalkislar, varislar, tarih):
+    return models.FlightSegment(
+        departure_airport=[[getattr(models.Airport, k), 0] for k in kalkislar],
+        arrival_airport=[[getattr(models.Airport, v), 0] for v in varislar],
+        travel_date=tarih.isoformat(),
+    )
+
+
+def google_takvim(models, search, segmentler, gece, ryanair_haric):
+    """Tarih takvimi: her tarih için en ucuz fiyat. {(gidis, donus): fiyat}"""
+    bas = bas_tarihi()
+    bit = BITIS - timedelta(days=gece or 0)
+    if bit < bas:
+        return {}
+    filtre = models.DateSearchFilters(
+        trip_type=models.TripType.ROUND_TRIP if gece else models.TripType.ONE_WAY,
+        passenger_info=models.PassengerInfo(adults=1),
+        flight_segments=segmentler,
+        stops=models.MaxStops.NON_STOP,
+        seat_type=models.SeatType.ECONOMY,
+        airlines_exclude=[models.Airline.FR] if ryanair_haric else None,
+        from_date=bas.isoformat(), to_date=bit.isoformat(),
+        duration=gece,
+    )
+    G_SAYIM["arama"] += 1
+    try:
+        sonuc = search.SearchDates().search(filtre, currency="EUR") or []
+    except Exception as hata:
+        G_SAYIM["hata"] += 1
+        print(f"  Google hata ({type(hata).__name__}: {hata})")
+        return {}
+    finally:
+        time.sleep(1)
+    G_SAYIM["tarih"] += len(sonuc)
+    cikti = {}
+    for dp in sonuc:
+        if dp.price is None:
+            continue
+        gidis = dp.date[0].date()
+        donus = dp.date[1].date() if len(dp.date) > 1 else None
+        cikti[(gidis, donus)] = dp.price
+    return cikti
+
+
+def google_detay(models, search, segmentler, ryanair_haric):
+    """Belirli tarihler için en ucuz uçuşun havayolu ve saatleri."""
+    try:
+        filtre = models.FlightSearchFilters(
+            trip_type=(models.TripType.ROUND_TRIP if len(segmentler) == 2
+                       else models.TripType.ONE_WAY),
+            passenger_info=models.PassengerInfo(adults=1),
+            flight_segments=segmentler,
+            stops=models.MaxStops.NON_STOP,
+            seat_type=models.SeatType.ECONOMY,
+            airlines_exclude=[models.Airline.FR] if ryanair_haric else None,
+            sort_by=models.SortBy.CHEAPEST,
+        )
+        sonuc = search.SearchFlights().search(filtre, top_n=1, currency="EUR")
+        time.sleep(1)
+        if not sonuc:
+            return None
+        ilk = sonuc[0]
+        parcalar = list(ilk) if isinstance(ilk, tuple) else [ilk]
+        cikti = []
+        for p in parcalar:
+            leg = p.legs[0]
+            k, v = leg.departure_airport.name.lstrip("_"), leg.arrival_airport.name.lstrip("_")
+            cikti.append(ucus(leg.airline.value, k, ad(k), v, ad(v), leg.departure_datetime))
+        return cikti
+    except Exception as hata:
+        print(f"  Google detay hata ({type(hata).__name__}: {hata})")
+        return None
+
+
+def google_linki(kalkis, varis, gidis, donus=None):
+    soru = f"Flights from {kalkis} to {varis} on {gidis}"
+    if donus:
+        soru += f" through {donus}"
+    return "https://www.google.com/travel/flights?q=" + urllib.parse.quote(soru)
+
+
+def google_gidis_donus(models, search):
+    """Aday listesi (detaysız). Detay sadece bildirilecekler için alınır."""
+    adaylar = []
+    for grup in GOOGLE_GRUPLAR:
+        for varis in grup["varislar"]:
+            for gece in grup["geceler"]:
+                bas = bas_tarihi()
+                takvim = google_takvim(models, search, [
+                    g_segment(models, KALKIS_HAVALIMANLARI, [varis], bas),
+                    g_segment(models, [varis], KALKIS_HAVALIMANLARI, bas + timedelta(days=gece)),
+                ], gece, ryanair_haric=True)
+                print(f"Google {varis} ({gece} gece): {len(takvim)} tarih")
+                for (gidis, donus), fiyat in takvim.items():
+                    if fiyat > MAX_FIYAT:
+                        continue
+                    donus = donus or gidis + timedelta(days=gece)
+                    adaylar.append({
+                        "anahtar": f"G_{varis}_{gidis}_{donus}", "bolum": "google",
+                        "fiyat": round(fiyat), "tarih": gidis,
+                        "baslik": f"{ad(varis)} ({varis})", "yer": varis,
+                        "oncelikli": varis in GOOGLE_ONCELIKLI,
+                        "_varis": varis, "_gidis": gidis, "_donus": donus,
+                    })
+    adaylar = sirala(adaylar, lambda g: g["oncelikli"])
+    return her_yerden_sinirla(adaylar, lambda g: g["yer"])
+
+
+def google_gidis_donus_detay(models, search, g):
+    detay = google_detay(models, search, [
+        g_segment(models, KALKIS_HAVALIMANLARI, [g["_varis"]], g["_gidis"]),
+        g_segment(models, [g["_varis"]], KALKIS_HAVALIMANLARI, g["_donus"]),
+    ], ryanair_haric=True)
+    if detay and len(detay) >= 2:
+        g["gidis"], g["donus"] = detay[0], detay[-1]
+        g["uyari"] = saat_uyarilari(g["gidis"], g["donus"])
+        g["link"] = google_linki(g["gidis"]["kalkis"], g["_varis"], g["_gidis"], g["_donus"])
+    else:
+        g["gidis"] = g["donus"] = None
+        g["link"] = google_linki("Warsaw", g["_varis"], g["_gidis"], g["_donus"])
+    return g
+
+
+def google_kucuk_sehir(models, search, ryanair_bulunan):
+    """Tek yön takvimlerini birleştirerek açık uçlu adaylar üretir."""
+    havalimanlari = sorted(ESLESME)
+    gidis_fiyat, donus_fiyat = {}, {}
+    bas = bas_tarihi()
+    for h in havalimanlari:
+        t = google_takvim(models, search,
+                          [g_segment(models, KALKIS_HAVALIMANLARI, [h], bas)],
+                          None, ryanair_haric=False)
+        gidis_fiyat[h] = {g: f for (g, _), f in t.items()}
+        t = google_takvim(models, search,
+                          [g_segment(models, [h], KALKIS_HAVALIMANLARI, bas)],
+                          None, ryanair_haric=False)
+        donus_fiyat[h] = {g: f for (g, _), f in t.items()}
+        print(f"Google kucuk sehir {h}: {len(gidis_fiyat[h])} gidis, "
+              f"{len(donus_fiyat[h])} donus tarihi")
+
+    adaylar = []
+    for a, donulecekler in ESLESME.items():
+        for gidis, f1 in gidis_fiyat.get(a, {}).items():
+            for b in donulecekler:
+                for ek in range(KUCUK_SEHIR_DONUS_EN_AZ, KUCUK_SEHIR_DONUS_EN_COK + 1):
+                    donus = gidis + timedelta(days=ek)
+                    f2 = donus_fiyat.get(b, {}).get(donus)
+                    if f2 is None or f1 + f2 > KUCUK_SEHIR_MAX_FIYAT:
+                        continue
+                    anahtar = kucuk_anahtar(a, b, gidis, donus)
+                    if anahtar in ryanair_bulunan:
+                        continue  # Ryanair'de zaten var (saatleri uygun)
+                    adaylar.append({"anahtar": anahtar, "fiyat": round(f1 + f2),
+                                    "tarih": gidis, "yer": (a, b),
+                                    "_a": a, "_b": b, "_gidis": gidis, "_donus": donus})
+    adaylar = sirala(adaylar)
+    return her_yerden_sinirla(adaylar, lambda g: g["yer"])
+
+
+def google_kucuk_sehir_detay(models, search, g):
+    gidis = google_detay(models, search, [
+        g_segment(models, KALKIS_HAVALIMANLARI, [g["_a"]], g["_gidis"])], False)
+    donus = google_detay(models, search, [
+        g_segment(models, [g["_b"]], KALKIS_HAVALIMANLARI, g["_donus"])], False)
+    gidis = gidis[0] if gidis else ucus("?", "PL", "Polonya", g["_a"], ad(g["_a"]), None)
+    donus = donus[0] if donus else ucus("?", g["_b"], ad(g["_b"]), "PL", "Polonya", None)
+    yeni = kucuk_gezi(g["anahtar"], g["fiyat"], gidis, donus)
+    yeni["tarih"] = g["tarih"]
+    yeni["uyari"] = saat_uyarilari(gidis, donus)
+    yeni["link"] = google_linki(gidis["kalkis"] if gidis["kalkis"] != "PL" else "Warsaw",
+                                g["_a"], g["_gidis"])
+    return yeni
+
+
+# ============ HAFIZA ============
 if HAFIZA_DOSYASI.exists():
     hafiza = json.loads(HAFIZA_DOSYASI.read_text(encoding="utf-8"))
 else:
     hafiza = {}
 
 
-def gezi_anahtari(g):
-    git_saat = g.outbound.departureTime.strftime("%Y-%m-%dT%H:%M")
-    don_saat = g.inbound.departureTime.strftime("%Y-%m-%dT%H:%M")
-    return f"{g.outbound.flightNumber}_{git_saat}_{g.inbound.flightNumber}_{don_saat}"
-
-
-yeniler = []
-for g in sonuclar:
-    anahtar = gezi_anahtari(g)
-    eski = hafiza.get(anahtar)
+def yeni_mi(g):
+    """Yeni ya da ucuzlamışsa eski fiyatı (ya da 0) döner, değilse None."""
+    eski = hafiza.get(g["anahtar"])
     if eski is None:
-        yeniler.append((g, None))
-    elif g.totalPrice < eski["fiyat"]:
-        yeniler.append((g, eski["fiyat"]))
-    hafiza[anahtar] = {
-        "fiyat": g.totalPrice,
-        "tarih": g.outbound.departureTime.strftime("%Y-%m-%d"),
-    }
+        return 0
+    if g["fiyat"] < eski["fiyat"]:
+        return eski["fiyat"]
+    return None
 
 
-
-# ---------- 3b. Google Flights (Wizz Air vb.) ----------
-def google_tara():
-    from fli.models import (Airline, Airport, DateSearchFilters, FlightSegment,
-                            MaxStops, PassengerInfo, SeatType,
-                            TimeRestrictions, TripType)
-    from fli.search import SearchDates
-
-    gidis_saat = int(GIDIS_EN_GEC.split(":")[0])
-    donus_saat = 0
-    arayici = SearchDates()
-    bas = max(BASLANGIC, date.today() + timedelta(days=1))
-    bulunan = {}
-    sayim = {"arama": 0, "hata": 0, "tarih": 0, "fiyat_uygun": 0}
-
-    for grup in GOOGLE_GRUPLAR:
-        for kalkis in KALKIS_HAVALIMANLARI:
-            for varis in grup["varislar"]:
-                for gece in grup["geceler"]:
-                    bit = BITIS - timedelta(days=gece)
-                    if bit <= bas:
-                        continue
-                    try:
-                        filtre = DateSearchFilters(
-                            trip_type=TripType.ROUND_TRIP,
-                            passenger_info=PassengerInfo(adults=1),
-                            flight_segments=[
-                                FlightSegment(
-                                    departure_airport=[[getattr(Airport, kalkis), 0]],
-                                    arrival_airport=[[getattr(Airport, varis), 0]],
-                                    travel_date=bas.isoformat(),
-                                    time_restrictions=TimeRestrictions(
-                                        earliest_departure=0,
-                                        latest_departure=gidis_saat),
-                                ),
-                                FlightSegment(
-                                    departure_airport=[[getattr(Airport, varis), 0]],
-                                    arrival_airport=[[getattr(Airport, kalkis), 0]],
-                                    travel_date=(bas + timedelta(days=gece)).isoformat(),
-                                    time_restrictions=TimeRestrictions(
-                                        earliest_departure=donus_saat,
-                                        latest_departure=23),
-                                ),
-                            ],
-                            stops=MaxStops.NON_STOP,
-                            seat_type=SeatType.ECONOMY,
-                            airlines_exclude=[Airline.FR],
-                            from_date=bas.isoformat(),
-                            to_date=bit.isoformat(),
-                            duration=gece,
-                        )
-                        sayim["arama"] += 1
-                        sonuc = arayici.search(filtre, currency="EUR") or []
-                    except Exception as hata:
-                        sayim["hata"] += 1
-                        print(f"  Google {kalkis}-{varis}: hata ({type(hata).__name__}: {hata})")
-                        time.sleep(2)
-                        continue
-                    sayim["tarih"] += len(sonuc)
-                    for dp in sonuc:
-                        if dp.price is None or dp.price > MAX_FIYAT:
-                            continue
-                        sayim["fiyat_uygun"] += 1
-                        gidis = dp.date[0].date()
-                        if len(dp.date) > 1:
-                            donus = dp.date[1].date()
-                        else:
-                            donus = gidis + timedelta(days=gece)
-                        anahtar = f"G_{kalkis}_{varis}_{gidis}_{donus}"
-                        bulunan[anahtar] = {"kalkis": kalkis, "varis": varis,
-                                            "gidis": gidis, "donus": donus,
-                                            "fiyat": round(dp.price)}
-                    print(f"Google {kalkis}-{varis} ({gece} gece): {len(sonuc)} tarih")
-                    time.sleep(1)
-    print(f"\nGOOGLE OZET: {sayim['arama']} arama, {sayim['hata']} hata, "
-          f"{sayim['tarih']} tarih bulundu, {sayim['fiyat_uygun']} tanesi "
-          f"{MAX_FIYAT} EUR altinda")
-    return bulunan
+def hafizaya_yaz(g):
+    hafiza[g["anahtar"]] = {"fiyat": g["fiyat"], "tarih": g["tarih"].isoformat()}
 
 
-def google_detay(g):
-    """Bildirilecek bir gezi için havayolu adını ve uçuş saatlerini getirir."""
-    try:
-        from fli.models import (Airline, Airport, FlightSearchFilters,
-                                FlightSegment, MaxStops, PassengerInfo,
-                                SeatType, SortBy, TimeRestrictions, TripType)
-        from fli.search import SearchFlights
-        filtre = FlightSearchFilters(
-            trip_type=TripType.ROUND_TRIP,
-            passenger_info=PassengerInfo(adults=1),
-            flight_segments=[
-                FlightSegment(
-                    departure_airport=[[getattr(Airport, g["kalkis"]), 0]],
-                    arrival_airport=[[getattr(Airport, g["varis"]), 0]],
-                    travel_date=g["gidis"].isoformat(),
-                    time_restrictions=TimeRestrictions(
-                        earliest_departure=0,
-                        latest_departure=int(GIDIS_EN_GEC.split(":")[0])),
-                ),
-                FlightSegment(
-                    departure_airport=[[getattr(Airport, g["varis"]), 0]],
-                    arrival_airport=[[getattr(Airport, g["kalkis"]), 0]],
-                    travel_date=g["donus"].isoformat(),
-                    time_restrictions=TimeRestrictions(
-                        earliest_departure=0,
-                        latest_departure=23),
-                ),
-            ],
-            stops=MaxStops.NON_STOP,
-            seat_type=SeatType.ECONOMY,
-            airlines_exclude=[Airline.FR],
-            sort_by=SortBy.CHEAPEST,
-        )
-        sonuc = SearchFlights().search(filtre, top_n=1, currency="EUR")
-        time.sleep(1)
-        if not sonuc:
-            return None
-        git_u, don_u = sonuc[0][0], sonuc[0][-1]
-        git_l, don_l = git_u.legs[0], don_u.legs[0]
-        adlar = []
-        for leg in (git_l, don_l):
-            ad = leg.airline.value
-            if ad not in adlar:
-                adlar.append(ad)
-        return " / ".join(adlar), git_l, don_l
-    except Exception as hata:
-        print(f"  Google detay {g['kalkis']}-{g['varis']}: hata ({hata})")
-        return None
+# ============ BİLDİRİM METNİ ============
+def zaman_metni(z):
+    return f"{z:%d.%m %H:%M}" if z else "saat ?"
 
 
-google_bloklar = []
-g_reddedilen = 0
+def blok(g):
+    fiyat = f"{g['fiyat']} €"
+    if g.get("eski_fiyat"):
+        fiyat += f" (önce {g['eski_fiyat']} €) 📉"
+    yildiz = "⭐ " if g.get("oncelikli") else ""
+    u = g.get("uyari", {})
+    satirlar = []
+
+    if g["bolum"] == "ryanair":
+        satirlar.append("🟦 RYANAIR")
+    elif g["bolum"] == "google":
+        satirlar.append("🟪 " + (g["gidis"]["havayolu"].upper() if g["gidis"]
+                                else "WIZZ AIR / DİĞER"))
+    satirlar.append(f"{yildiz}{g['baslik']} - {fiyat}")
+
+    if g["gidis"]:
+        for etiket, f, uyari in (("Gidiş", g["gidis"], u.get("gidis")),
+                                 ("Dönüş", g["donus"], u.get("donus"))):
+            satir = (f"{etiket}: {f['kalkis_ad']} ({f['kalkis']}) → "
+                     f"{f['varis_ad']} ({f['varis']})  {zaman_metni(f['zaman'])}")
+            if g["bolum"] == "kucuk":
+                satir += f"  [{f['havayolu']}]"
+            if uyari:
+                satir += f" {uyari}"
+            satirlar.append(satir)
+    else:
+        satirlar.append(f"Gidiş {g['_gidis']:%d.%m}, dönüş {g['_donus']:%d.%m}")
+
+    if g.get("not"):
+        satirlar.append(g["not"])
+    if g.get("link"):
+        satirlar.append(g["link"])
+    return "\n".join(satirlar)
+
+
+# ============ ÇALIŞTIR ============
+bolumler = {"ryanair": [], "google": [], "kucuk": []}
+
+# 1. Ryanair gidiş-dönüş
+for g in ryanair_gidis_donus():
+    eski = yeni_mi(g)
+    if eski is not None:
+        g["eski_fiyat"] = eski
+        bolumler["ryanair"].append(g)
+
+# 3a. Küçük şehir — Ryanair
+r_kucuk = ryanair_kucuk_sehir()
+r_kucuk_secilen = her_yerden_sinirla(sirala(r_kucuk.values()), lambda g: g["yer"])
+
+# 2 + 3b. Google
+g_kucuk_secilen = []
 if GOOGLE_ACIK:
-    print("\nGoogle Flights taraniyor...")
     try:
-        g_bulunan = google_tara()
+        models, search = google_modulleri()
     except ImportError:
         print("flights kutuphanesi kurulu degil, Google atlandi.")
-        g_bulunan = {}
+        models = None
+    if models:
+        print("\nGoogle Flights taraniyor...")
+        for g in google_gidis_donus(models, search):
+            eski = yeni_mi(g)
+            if eski is None:
+                continue
+            g["eski_fiyat"] = eski
+            bolumler["google"].append(google_gidis_donus_detay(models, search, g))
+        for g in google_kucuk_sehir(models, search, r_kucuk):
+            if yeni_mi(g) is None:
+                continue
+            g_kucuk_secilen.append(g)
+        print(f"\nGOOGLE OZET: {G_SAYIM['arama']} arama, {G_SAYIM['hata']} hata, "
+              f"{G_SAYIM['tarih']} tarih bulundu")
 
-    g_sayac = {}
-    for anahtar, g in sorted(g_bulunan.items(),
-                             key=lambda x: (x[1]["varis"] not in GOOGLE_ONCELIKLI,
-                                            x[1]["fiyat"])):
-        if g_sayac.get(g["varis"], 0) >= HER_YERDEN_MAX:
-            continue
-        g_sayac[g["varis"]] = g_sayac.get(g["varis"], 0) + 1
+# Küçük şehir bölümünü birleştir (önce Ryanair, Google sadece eksikleri)
+for g in r_kucuk_secilen:
+    eski = yeni_mi(g)
+    if eski is not None:
+        g["eski_fiyat"] = eski
+        bolumler["kucuk"].append(g)
+if g_kucuk_secilen and GOOGLE_ACIK and models:
+    for g in g_kucuk_secilen:
+        if len(bolumler["kucuk"]) >= 12:
+            break
+        tam = google_kucuk_sehir_detay(models, search, g)
+        tam["eski_fiyat"] = yeni_mi(tam)
+        bolumler["kucuk"].append(tam)
 
-        eski = hafiza.get(anahtar)
-        hafiza[anahtar] = {"fiyat": g["fiyat"], "tarih": g["gidis"].isoformat()}
-        if eski is not None and g["fiyat"] >= eski["fiyat"]:
-            continue
+# Sıralama: her bölümde Kasım önce, sonra öncelikli, sonra fiyat
+bolumler["ryanair"] = sirala(bolumler["ryanair"], lambda g: g.get("oncelikli"))
+bolumler["google"] = sirala(bolumler["google"], lambda g: g.get("oncelikli"))
+bolumler["kucuk"] = sirala(bolumler["kucuk"])
 
-        yildiz = "⭐ " if g["varis"] in GOOGLE_ONCELIKLI else ""
-        if eski is None:
-            fiyat = f"{g['fiyat']} €"
-        else:
-            fiyat = f"{g['fiyat']} € (önce {eski['fiyat']} €) 📉"
-        detay = google_detay(g)
-        soru = (f"Flights from {g['kalkis']} to {g['varis']} "
-                f"on {g['gidis']} through {g['donus']}")
-        link = "https://www.google.com/travel/flights?q=" + urllib.parse.quote(soru)
-        if detay and not yeterli_mi(detay[1].departure_datetime,
-                                    detay[2].departure_datetime):
-            g_reddedilen += 1
-            continue  # saatler kötü, orada yeterince vakit yok
-        if detay:
-            havayolu, git_l, don_l = detay
-            satirlar = (
-                f"Gidiş: {git_l.departure_airport.name} → {git_l.arrival_airport.name}  "
-                f"{git_l.departure_datetime:%d.%m %H:%M}\n"
-                f"Dönüş: {don_l.departure_airport.name} → {don_l.arrival_airport.name}  "
-                f"{don_l.departure_datetime:%d.%m %H:%M}\n"
-                f"{sure_metni(git_l.departure_datetime, don_l.departure_datetime)}"
-            )
-        else:
-            havayolu = "Wizz Air / diğer"
-            satirlar = f"Gidiş {g['gidis']:%d.%m}, dönüş {g['donus']:%d.%m}"
-        google_bloklar.append(
-            f"🟪 {havayolu.upper()}\n"
-            f"{yildiz}{g['kalkis']} ⇄ {g['varis']} - {fiyat}\n"
-            f"{satirlar}\n"
-            f"{link}"
-        )
-    print(f"Google: {len(google_bloklar)} yeni gezi bildirilecek, "
-          f"{g_reddedilen} tanesi saat kuralina uymadigi icin elendi")
+BASLIKLAR = {
+    "ryanair": "━━ 🟦 RYANAIR (filtrelere uygun) ━━",
+    "google": "━━ 🟪 WIZZ AIR / DİĞER (Google) ━━",
+    "kucuk": "━━ 🏘️ KÜÇÜK ŞEHİR ROTALARI ━━",
+}
 
+# Mesajı boyut sınırına kadar doldur; sadece gönderilenler hafızaya yazılır.
+# Önce her bölümden ilk 3 gezi alınır (bir bölüm diğerlerini ezmesin),
+# sonra kalan yer sırayla doldurulur.
+SIRA = ("ryanair", "google", "kucuk")
+secilen = {b: [] for b in SIRA}
+
+
+def mesaj_olustur(secim):
+    parca = []
+    for b in SIRA:
+        if secim[b]:
+            parca.append(BASLIKLAR[b])
+            parca += [blok(g) for g in secim[b]]
+    return "\n\n".join(parca)
+
+
+for tur_siniri in (3, None):
+    for b in SIRA:
+        for g in bolumler[b]:
+            if g in secilen[b]:
+                continue
+            if tur_siniri and len(secilen[b]) >= tur_siniri:
+                break
+            secilen[b].append(g)
+            if len(mesaj_olustur(secilen).encode("utf-8")) > MAX_MESAJ_BAYT:
+                secilen[b].pop()
+                break
+
+gonderilen = sum(len(v) for v in secilen.values())
+kalan = sum(len(bolumler[b]) for b in SIRA) - gonderilen
+for b in SIRA:
+    for g in secilen[b]:
+        hafizaya_yaz(g)
+parcalar = [mesaj_olustur(secilen)] if gonderilen else []
+
+if kalan:
+    parcalar.append(f"… +{kalan} gezi daha (bir sonraki bildirimde)")
+
+# Tarihi geçmişleri hafızadan sil ve kaydet
 bugun = date.today().isoformat()
 hafiza = {k: v for k, v in hafiza.items() if v["tarih"] >= bugun}
 HAFIZA_DOSYASI.write_text(json.dumps(hafiza, indent=2), encoding="utf-8")
 
-
-# ---------- 4. Bildirim ----------
-bloklar = []
-for g, eski_fiyat in yeniler:
-    git = g.outbound
-    don = g.inbound
-    yildiz = "⭐ " if ulke(git.destinationFull) in ONCELIKLI_ULKELER else ""
-
-    if eski_fiyat is None:
-        fiyat = f"{g.totalPrice:.0f} €"
-    else:
-        fiyat = f"{g.totalPrice:.0f} € (önce {eski_fiyat:.0f} €) 📉"
-
-    if git.destination == don.origin:
-        yer_adi = sehir(git.destinationFull)
-    else:
-        yer_adi = f"🔀 {sehir(git.destinationFull)} → {sehir(don.originFull)}"
-    baslik = f"{yildiz}{yer_adi} - {fiyat}"
-    gidis = (f"Gidiş: {sehir(git.originFull)} ({git.origin}) → "
-             f"{sehir(git.destinationFull)} ({git.destination})  "
-             f"{git.departureTime:%d.%m %H:%M}")
-    donus = (f"Dönüş: {sehir(don.originFull)} ({don.origin}) → "
-             f"{sehir(don.destinationFull)} ({don.destination})  "
-             f"{don.departureTime:%d.%m %H:%M}")
-    sure = sure_metni(git.departureTime, don.departureTime)
-    bloklar.append("🟦 RYANAIR\n" + baslik + "\n" + gidis + "\n" + donus + "\n" + sure)
-
-bloklar = bloklar + google_bloklar
-
 print("")
-print(f"Ryanair: {len(sonuclar)} gezi. Bildirilecek yeni/ucuzlamis: {len(bloklar)}")
+print(f"Ryanair: {len(bolumler['ryanair'])}, Google: {len(bolumler['google'])}, "
+      f"Kucuk sehir: {len(bolumler['kucuk'])} yeni gezi. "
+      f"Gonderilen: {gonderilen}, sonraya kalan: {kalan}")
+mesaj = "\n\n".join(parcalar)
 print("")
-print("\n\n".join(bloklar))
+print(mesaj)
 
-if bloklar and NTFY_KONU:
-    mesaj = "\n\n".join(bloklar[:15])
+if gonderilen and NTFY_KONU:
     istek = urllib.request.Request(
         f"https://ntfy.sh/{NTFY_KONU}",
         data=mesaj.encode("utf-8"),
-        headers={"Title": f"{len(bloklar)} yeni ucuz gezi", "Tags": "airplane"},
+        headers={"Title": f"{gonderilen} yeni ucuz gezi", "Tags": "airplane"},
     )
     urllib.request.urlopen(istek)
     print("Telefona gonderildi.")
-elif not bloklar:
+elif not gonderilen:
     print("Yeni bir sey yok, bildirim gonderilmedi.")
