@@ -220,17 +220,18 @@ def gunler():
         gun += timedelta(days=1)
 
 
-def ucus(havayolu, kalkis, kalkis_ad, varis, varis_ad, zaman):
+def ucus(havayolu, kalkis, kalkis_ad, varis, varis_ad, zaman, saat_yok=False):
     return {"havayolu": havayolu, "kalkis": kalkis, "kalkis_ad": kalkis_ad,
-            "varis": varis, "varis_ad": varis_ad, "zaman": zaman}
+            "varis": varis, "varis_ad": varis_ad, "zaman": zaman,
+            "saat_yok": saat_yok}
 
 
 def saat_uyarilari(gidis, donus):
     """Google bölümleri için: saat kuralına uymayanları işaretle."""
     u = {}
-    if gidis["zaman"] and gidis["zaman"].strftime("%H:%M") > GIDIS_EN_GEC:
+    if not gidis.get("saat_yok") and gidis["zaman"].strftime("%H:%M") > GIDIS_EN_GEC:
         u["gidis"] = "⚠️ geç gidiş"
-    if donus["zaman"] and donus["zaman"].strftime("%H:%M") < DONUS_EN_ERKEN:
+    if not donus.get("saat_yok") and donus["zaman"].strftime("%H:%M") < DONUS_EN_ERKEN:
         u["donus"] = "⚠️ erken dönüş"
     return u
 
@@ -459,6 +460,7 @@ def google_detay(models, search, segmentler, ryanair_haric):
         sonuc = search.SearchFlights().search(filtre, top_n=1, currency="EUR")
         time.sleep(1)
         if not sonuc:
+            print("  Google detay: sonuc bos")
             return None
         ilk = sonuc[0]
         parcalar = list(ilk) if isinstance(ilk, tuple) else [ilk]
@@ -518,7 +520,7 @@ def google_gidis_donus_detay(models, search, g):
         g["link"] = google_linki(g["gidis"]["kalkis"], g["_varis"], g["_gidis"], g["_donus"])
     else:
         g["gidis"] = g["donus"] = None
-        g["link"] = google_linki("Warsaw", g["_varis"], g["_gidis"], g["_donus"])
+        g["link"] = google_linki("Poland", g["_varis"], g["_gidis"], g["_donus"])
     return g
 
 
@@ -563,12 +565,17 @@ def google_kucuk_sehir_detay(models, search, g):
         g_segment(models, KALKIS_HAVALIMANLARI, [g["_a"]], g["_gidis"])], False)
     donus = google_detay(models, search, [
         g_segment(models, [g["_b"]], KALKIS_HAVALIMANLARI, g["_donus"])], False)
-    gidis = gidis[0] if gidis else ucus("?", "PL", "Polonya", g["_a"], ad(g["_a"]), None)
-    donus = donus[0] if donus else ucus("?", g["_b"], ad(g["_b"]), "PL", "Polonya", None)
+    gece_yarisi = datetime.min.time()
+    gidis = gidis[0] if gidis else ucus(
+        "havayolu ?", "PL", "Polonya", g["_a"], ad(g["_a"]),
+        datetime.combine(g["_gidis"], gece_yarisi), saat_yok=True)
+    donus = donus[0] if donus else ucus(
+        "havayolu ?", g["_b"], ad(g["_b"]), "PL", "Polonya",
+        datetime.combine(g["_donus"], gece_yarisi), saat_yok=True)
     yeni = kucuk_gezi(g["anahtar"], g["fiyat"], gidis, donus)
     yeni["tarih"] = g["tarih"]
     yeni["uyari"] = saat_uyarilari(gidis, donus)
-    yeni["link"] = google_linki(gidis["kalkis"] if gidis["kalkis"] != "PL" else "Warsaw",
+    yeni["link"] = google_linki(gidis["kalkis"] if gidis["kalkis"] != "PL" else "Poland",
                                 g["_a"], g["_gidis"])
     return yeni
 
@@ -595,8 +602,10 @@ def hafizaya_yaz(g):
 
 
 # ============ BİLDİRİM METNİ ============
-def zaman_metni(z):
-    return f"{z:%d.%m %H:%M}" if z else "saat ?"
+def zaman_metni(f):
+    if f.get("saat_yok"):
+        return f"{f['zaman']:%d.%m} (saat için linke bak)"
+    return f"{f['zaman']:%d.%m %H:%M}"
 
 
 def blok(g):
@@ -618,7 +627,7 @@ def blok(g):
         for etiket, f, uyari in (("Gidiş", g["gidis"], u.get("gidis")),
                                  ("Dönüş", g["donus"], u.get("donus"))):
             satir = (f"{etiket}: {f['kalkis_ad']} ({f['kalkis']}) → "
-                     f"{f['varis_ad']} ({f['varis']})  {zaman_metni(f['zaman'])}")
+                     f"{f['varis_ad']} ({f['varis']})  {zaman_metni(f)}")
             if g["bolum"] == "kucuk":
                 satir += f"  [{f['havayolu']}]"
             if uyari:
@@ -669,8 +678,11 @@ if GOOGLE_ACIK:
     if models:
         print("\nGoogle Flights taraniyor...")
         # Detay (havayolu, saat) sadece bildirilecek ilk BOLUM_MAX için alınır
-        bolumler["google"] = [google_gidis_donus_detay(models, search, g)
-                              for g in ayir(google_gidis_donus(models, search))]
+        for g in ayir(google_gidis_donus(models, search)):
+            try:
+                bolumler["google"].append(google_gidis_donus_detay(models, search, g))
+            except Exception as hata:
+                print(f"  Google detay hata ({type(hata).__name__}: {hata})")
         kucuk_adaylar += google_kucuk_sehir(models, search, r_kucuk)
         print(f"\nGOOGLE OZET: {G_SAYIM['arama']} arama, {G_SAYIM['hata']} hata, "
               f"{G_SAYIM['tarih']} tarih bulundu")
@@ -680,7 +692,11 @@ kucuk_adaylar = her_yerden_sinirla(sirala(kucuk_adaylar), lambda g: g["yer"])
 for g in ayir(kucuk_adaylar):
     if "bolum" not in g:   # Google adayı: detayını şimdi al
         eski = g["eski_fiyat"]
-        g = google_kucuk_sehir_detay(models, search, g)
+        try:
+            g = google_kucuk_sehir_detay(models, search, g)
+        except Exception as hata:
+            print(f"  Kucuk sehir detay hata ({type(hata).__name__}: {hata})")
+            continue
         g["eski_fiyat"] = eski
     bolumler["kucuk"].append(g)
 
