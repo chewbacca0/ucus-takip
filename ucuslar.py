@@ -178,6 +178,9 @@ SEHIR = {
 
 HAFIZA_DOSYASI = Path("bildirilenler.json")
 MAX_MESAJ_BAYT = 3800        # ntfy 4096 baytın üstünü dosya olarak gönderir
+BOLUM_MAX = 12               # her bölümden en fazla kaç gezi bildirilsin
+# Fazlası bildirim olarak bölünür: her bölüm ayrı bildirim, sığmazsa (1/2), (2/2)...
+# BOLUM_MAX'ı geçen geziler bildirilmez ve sonradan da "yeni" diye gelmez.
 # =======================================================
 
 
@@ -633,54 +636,53 @@ def blok(g):
 
 # ============ ÇALIŞTIR ============
 bolumler = {"ryanair": [], "google": [], "kucuk": []}
+atlanan = []   # BOLUM_MAX'ı aşanlar: bildirilmez ama hafızaya yazılır
+
+
+def ayir(adaylar):
+    """Yeni/ucuzlamış olanlardan ilk BOLUM_MAX'ı döner, kalanı atlanana ekler."""
+    yeniler = []
+    for g in adaylar:
+        eski = yeni_mi(g)
+        if eski is None:
+            continue
+        g["eski_fiyat"] = eski
+        yeniler.append(g)
+    atlanan.extend(yeniler[BOLUM_MAX:])
+    return yeniler[:BOLUM_MAX]
+
 
 # 1. Ryanair gidiş-dönüş
-for g in ryanair_gidis_donus():
-    eski = yeni_mi(g)
-    if eski is not None:
-        g["eski_fiyat"] = eski
-        bolumler["ryanair"].append(g)
+bolumler["ryanair"] = ayir(ryanair_gidis_donus())
 
-# 3a. Küçük şehir — Ryanair
+# 3a. Küçük şehir — Ryanair adayları
 r_kucuk = ryanair_kucuk_sehir()
-r_kucuk_secilen = her_yerden_sinirla(sirala(r_kucuk.values()), lambda g: g["yer"])
+kucuk_adaylar = list(r_kucuk.values())
 
 # 2 + 3b. Google
-g_kucuk_secilen = []
+models = None
 if GOOGLE_ACIK:
     try:
         models, search = google_modulleri()
     except ImportError:
         print("flights kutuphanesi kurulu degil, Google atlandi.")
-        models = None
     if models:
         print("\nGoogle Flights taraniyor...")
-        for g in google_gidis_donus(models, search):
-            eski = yeni_mi(g)
-            if eski is None:
-                continue
-            g["eski_fiyat"] = eski
-            bolumler["google"].append(google_gidis_donus_detay(models, search, g))
-        for g in google_kucuk_sehir(models, search, r_kucuk):
-            if yeni_mi(g) is None:
-                continue
-            g_kucuk_secilen.append(g)
+        # Detay (havayolu, saat) sadece bildirilecek ilk BOLUM_MAX için alınır
+        bolumler["google"] = [google_gidis_donus_detay(models, search, g)
+                              for g in ayir(google_gidis_donus(models, search))]
+        kucuk_adaylar += google_kucuk_sehir(models, search, r_kucuk)
         print(f"\nGOOGLE OZET: {G_SAYIM['arama']} arama, {G_SAYIM['hata']} hata, "
               f"{G_SAYIM['tarih']} tarih bulundu")
 
-# Küçük şehir bölümünü birleştir (önce Ryanair, Google sadece eksikleri)
-for g in r_kucuk_secilen:
-    eski = yeni_mi(g)
-    if eski is not None:
+# 3. Küçük şehir: Ryanair + Google adaylarını birlikte sırala, ilk BOLUM_MAX
+kucuk_adaylar = her_yerden_sinirla(sirala(kucuk_adaylar), lambda g: g["yer"])
+for g in ayir(kucuk_adaylar):
+    if "bolum" not in g:   # Google adayı: detayını şimdi al
+        eski = g["eski_fiyat"]
+        g = google_kucuk_sehir_detay(models, search, g)
         g["eski_fiyat"] = eski
-        bolumler["kucuk"].append(g)
-if g_kucuk_secilen and GOOGLE_ACIK and models:
-    for g in g_kucuk_secilen:
-        if len(bolumler["kucuk"]) >= 12:
-            break
-        tam = google_kucuk_sehir_detay(models, search, g)
-        tam["eski_fiyat"] = yeni_mi(tam)
-        bolumler["kucuk"].append(tam)
+    bolumler["kucuk"].append(g)
 
 # Sıralama: her bölümde Kasım önce, sonra öncelikli, sonra fiyat
 bolumler["ryanair"] = sirala(bolumler["ryanair"], lambda g: g.get("oncelikli"))
@@ -688,48 +690,63 @@ bolumler["google"] = sirala(bolumler["google"], lambda g: g.get("oncelikli"))
 bolumler["kucuk"] = sirala(bolumler["kucuk"])
 
 BASLIKLAR = {
-    "ryanair": "━━ 🟦 RYANAIR (filtrelere uygun) ━━",
-    "google": "━━ 🟪 WIZZ AIR / DİĞER (Google) ━━",
-    "kucuk": "━━ 🏘️ KÜÇÜK ŞEHİR ROTALARI ━━",
+    "ryanair": "🟦 Ryanair",
+    "google": "🟪 Wizz Air / diğer",
+    "kucuk": "🏘️ Küçük şehir rotaları",
 }
 
-# Mesajı boyut sınırına kadar doldur; sadece gönderilenler hafızaya yazılır.
-# Önce her bölümden ilk 3 gezi alınır (bir bölüm diğerlerini ezmesin),
-# sonra kalan yer sırayla doldurulur.
-SIRA = ("ryanair", "google", "kucuk")
-secilen = {b: [] for b in SIRA}
+
+def mesajlara_bol(bloklar):
+    """Blokları ntfy sınırına sığacak şekilde birden fazla mesaja böler."""
+    mesajlar, simdiki = [], []
+    for b in bloklar:
+        aday = "\n\n".join(simdiki + [b])
+        if simdiki and len(aday.encode("utf-8")) > MAX_MESAJ_BAYT:
+            mesajlar.append("\n\n".join(simdiki))
+            simdiki = [b]
+        else:
+            simdiki.append(b)
+    if simdiki:
+        mesajlar.append("\n\n".join(simdiki))
+    return mesajlar
 
 
-def mesaj_olustur(secim):
-    parca = []
-    for b in SIRA:
-        if secim[b]:
-            parca.append(BASLIKLAR[b])
-            parca += [blok(g) for g in secim[b]]
-    return "\n\n".join(parca)
+def gonder(baslik, metin):
+    print(f"\n===== {baslik} =====\n{metin}")
+    if not NTFY_KONU:
+        return
+    istek = urllib.request.Request(
+        f"https://ntfy.sh/{NTFY_KONU}",
+        data=metin.encode("utf-8"),
+        headers={"Title": baslik_ascii(baslik), "Tags": "airplane"},
+    )
+    urllib.request.urlopen(istek)
+    time.sleep(1)
 
 
-for tur_siniri in (3, None):
-    for b in SIRA:
-        for g in bolumler[b]:
-            if g in secilen[b]:
-                continue
-            if tur_siniri and len(secilen[b]) >= tur_siniri:
-                break
-            secilen[b].append(g)
-            if len(mesaj_olustur(secilen).encode("utf-8")) > MAX_MESAJ_BAYT:
-                secilen[b].pop()
-                break
+def baslik_ascii(metin):
+    """HTTP başlığına Türkçe karakter/emoji konamaz; sadeleştir."""
+    cevir = str.maketrans("çğıöşüÇĞİÖŞÜ", "cgiosuCGIOSU")
+    return metin.translate(cevir).encode("ascii", "ignore").decode().strip()
 
-gonderilen = sum(len(v) for v in secilen.values())
-kalan = sum(len(bolumler[b]) for b in SIRA) - gonderilen
-for b in SIRA:
-    for g in secilen[b]:
+
+gonderilen = 0
+for b in ("ryanair", "google", "kucuk"):
+    geziler = bolumler[b]
+    if not geziler:
+        continue
+    mesajlar = mesajlara_bol([blok(g) for g in geziler])
+    for i, metin in enumerate(mesajlar, 1):
+        baslik = f"{BASLIKLAR[b]}: {len(geziler)} yeni gezi"
+        if len(mesajlar) > 1:
+            baslik += f" ({i}/{len(mesajlar)})"
+        gonder(baslik, metin)
+    for g in geziler:
         hafizaya_yaz(g)
-parcalar = [mesaj_olustur(secilen)] if gonderilen else []
+    gonderilen += len(geziler)
 
-if kalan:
-    parcalar.append(f"… +{kalan} gezi daha (bir sonraki bildirimde)")
+for g in atlanan:
+    hafizaya_yaz(g)
 
 # Tarihi geçmişleri hafızadan sil ve kaydet
 bugun = date.today().isoformat()
@@ -738,19 +755,7 @@ HAFIZA_DOSYASI.write_text(json.dumps(hafiza, indent=2), encoding="utf-8")
 
 print("")
 print(f"Ryanair: {len(bolumler['ryanair'])}, Google: {len(bolumler['google'])}, "
-      f"Kucuk sehir: {len(bolumler['kucuk'])} yeni gezi. "
-      f"Gonderilen: {gonderilen}, sonraya kalan: {kalan}")
-mesaj = "\n\n".join(parcalar)
-print("")
-print(mesaj)
-
-if gonderilen and NTFY_KONU:
-    istek = urllib.request.Request(
-        f"https://ntfy.sh/{NTFY_KONU}",
-        data=mesaj.encode("utf-8"),
-        headers={"Title": f"{gonderilen} yeni ucuz gezi", "Tags": "airplane"},
-    )
-    urllib.request.urlopen(istek)
-    print("Telefona gonderildi.")
-elif not gonderilen:
+      f"Kucuk sehir: {len(bolumler['kucuk'])} gezi bildirildi. "
+      f"Sinir yuzunden atlanan: {len(atlanan)}")
+if not gonderilen:
     print("Yeni bir sey yok, bildirim gonderilmedi.")
